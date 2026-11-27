@@ -22,7 +22,8 @@ recv(Socket, Timeout) ->
   case gen_tcp:recv(Socket, 0, Timeout) of
     {ok, Data} -> {ok, Data};
     {error, timeout} -> {error, timeout};
-    {error, _Reason} -> {error, closed}
+    {error, closed} -> {error, closed};
+    {error, _Reason} -> {error, unexpected_socket_error}
   end.
 
 close(Socket) ->

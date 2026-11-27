@@ -18,10 +18,12 @@ import websocks
 pub type EncodeError {
   UnsafeHeader(name: String)
   InvalidStatus(status: Int)
+  ConnectTunnelUnsupported
 }
 
 pub fn error_to_string(error: EncodeError) -> String {
   case error {
+    ConnectTunnelUnsupported -> "HTTP/1 CONNECT tunneling is unsupported"
     UnsafeHeader(name) -> "Handler produced an unsafe response header: " <> name
     InvalidStatus(status) ->
       "A handler answered with status "
@@ -71,7 +73,7 @@ pub fn encode_response(
   keep_alive: http1.KeepAlive,
   date_cache: option.Option(CachedDate),
 ) -> Result(#(Encoded, option.Option(CachedDate)), EncodeError) {
-  use Nil <- result.try(validate_status(response.status, response.body))
+  use Nil <- result.try(validate_status(response.status, response.body, method))
   use state <- result.try(encode_headers(
     response.headers,
     reserved(response.body),
@@ -82,12 +84,16 @@ pub fn encode_response(
   let keep_alive = http1.and_keep_alive(keep_alive, state.keep_alive)
   let status = response.status
 
-  let encoded = case response.body, is_bodyless(status) {
+  let encoded = case response.body, status {
+    body, 205 -> {
+      file.release_body(body)
+      sized(state, status, keep_alive, 0, NoRemainder)
+    }
     connection.Websocket(connection.WebsocketMetadata(context:, handler:)),
-      _bodyless
+      _status
     -> switching_protocols(state, status, context, handler)
-    body, True -> bodyless(state, status, keep_alive, body)
-    body, False -> encode_body(state, status, keep_alive, version, body)
+    body, 204 | body, 304 -> bodyless(state, status, keep_alive, body)
+    body, _status -> encode_body(state, status, keep_alive, version, body)
   }
 
   let encoded = case method {
@@ -101,16 +107,15 @@ pub fn encode_response(
 fn validate_status(
   status: Int,
   body: connection.Body,
+  method: http.Method,
 ) -> Result(Nil, EncodeError) {
-  case body {
-    connection.Websocket(..) -> Ok(Nil)
-    _body if status >= 200 && status <= 599 -> Ok(Nil)
-    _body -> Error(InvalidStatus(status))
+  case method, body {
+    http.Connect, _body if status >= 200 && status < 300 ->
+      Error(ConnectTunnelUnsupported)
+    _method, connection.Websocket(..) -> Ok(Nil)
+    _method, _body if status >= 200 && status <= 599 -> Ok(Nil)
+    _method, _body -> Error(InvalidStatus(status))
   }
-}
-
-fn is_bodyless(status: Int) -> Bool {
-  status == 204 || status == 304
 }
 
 fn bodyless(
@@ -291,14 +296,18 @@ pub fn frame(
   chunk: bytes_tree.BytesTree,
   framing: http1.StreamFraming,
 ) -> bytes_tree.BytesTree {
-  case framing, bytes_tree.byte_size(chunk) {
-    http1.CloseDelimitedStream, _size | http1.ChunkedStream, 0 -> chunk
-    http1.ChunkedStream, size ->
-      bytes_tree.new()
-      |> bytes_tree.append_string(int.to_base16(size))
-      |> bytes_tree.append(<<"\r\n">>)
-      |> bytes_tree.append_tree(chunk)
-      |> bytes_tree.append(<<"\r\n">>)
+  case framing {
+    http1.CloseDelimitedStream -> chunk
+    http1.ChunkedStream ->
+      case bytes_tree.byte_size(chunk) {
+        0 -> chunk
+        size ->
+          bytes_tree.new()
+          |> bytes_tree.append_string(int.to_base16(size))
+          |> bytes_tree.append(<<"\r\n">>)
+          |> bytes_tree.append_tree(chunk)
+          |> bytes_tree.append(<<"\r\n">>)
+      }
   }
 }
 
@@ -398,12 +407,14 @@ fn encode_headers(
   let initial = EncodeState(bytes_tree.new(), http1.KeepAlive)
   use state, #(name, value) <- list.try_fold(headers, initial)
 
-  case name, reserved {
-    "date", _reserved -> Ok(state)
+  case name |> bit_array.from_string |> parser.lowercase_ascii, reserved {
+    <<"date">>, _reserved -> Ok(state)
+    <<"content-length">>, _reserved | <<"transfer-encoding">>, _reserved ->
+      Ok(state)
     _name, Handshake -> append_header(state, name, value)
-    "content-length", _reserved | "transfer-encoding", _reserved -> Ok(state)
-    "content-type", FramingAndSse | "cache-control", FramingAndSse -> Ok(state)
-    "connection", _reserved ->
+    <<"content-type">>, FramingAndSse | <<"cache-control">>, FramingAndSse ->
+      Ok(state)
+    <<"connection">>, _reserved ->
       case parser.find_unsafe_header_byte(value) {
         Error(Nil) -> {
           let lowered = value |> bit_array.from_string |> parser.lowercase_ascii

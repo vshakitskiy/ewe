@@ -167,7 +167,12 @@ fn respond(
       logging.log(logging.Error, encoder.error_to_string(error))
       file.release_body(response.body)
 
-      refuse(connection, encoder.internal_server_error())
+      let response = case error {
+        encoder.ConnectTunnelUnsupported -> encoder.error_response(501)
+        encoder.UnsafeHeader(_name) | encoder.InvalidStatus(_status) ->
+          encoder.internal_server_error()
+      }
+      refuse(connection, response)
       Ok(SentClose)
     }
   }
@@ -718,19 +723,39 @@ fn parse_chunk_size(line: BitArray) -> parser.Step(Int) {
   }
 }
 
+const ascii_zero = 48
+
+const ascii_nine = 57
+
+const ascii_lower_a = 97
+
+const ascii_lower_f = 102
+
+const ascii_upper_a = 65
+
+const ascii_upper_f = 70
+
 fn parse_hex_digits(bits: BitArray, acc: Int, any: Bool) -> Result(Int, Nil) {
   case bits {
-    <<byte, remaining:bits>> if byte >= 48 && byte <= 57 ->
-      parse_hex_digits(remaining, acc * 16 + { byte - 48 }, True)
-    <<byte, remaining:bits>> if byte >= 97 && byte <= 102 ->
-      parse_hex_digits(remaining, acc * 16 + { byte - 87 }, True)
-    <<byte, remaining:bits>> if byte >= 65 && byte <= 70 ->
-      parse_hex_digits(remaining, acc * 16 + { byte - 55 }, True)
+    <<byte, remaining:bits>> if byte >= ascii_zero && byte <= ascii_nine ->
+      parse_hex_digits(remaining, acc * 16 + { byte - ascii_zero }, True)
+    <<byte, remaining:bits>> if byte >= ascii_lower_a && byte <= ascii_lower_f ->
+      parse_hex_digits(
+        remaining,
+        acc * 16 + { byte - ascii_lower_a + 10 },
+        True,
+      )
+    <<byte, remaining:bits>> if byte >= ascii_upper_a && byte <= ascii_upper_f ->
+      parse_hex_digits(
+        remaining,
+        acc * 16 + { byte - ascii_upper_a + 10 },
+        True,
+      )
     <<>> if any -> Ok(acc)
     _extension if any ->
-      case parser.trim_whitespace(bits) {
-        <<";", _extension:bits>> -> Ok(acc)
-        _bits -> Error(Nil)
+      case valid_chunk_extensions(bits) {
+        True -> Ok(acc)
+        False -> Error(Nil)
       }
     _bits -> Error(Nil)
   }
@@ -823,3 +848,6 @@ fn socket_error_reason(record: dynamic.Dynamic) -> socket.SocketError
 
 @external(erlang, "ewe_ffi", "socket_payload")
 fn socket_payload(record: dynamic.Dynamic) -> BitArray
+
+@external(erlang, "ewe_ffi", "valid_chunk_extensions")
+fn valid_chunk_extensions(bits: BitArray) -> Bool

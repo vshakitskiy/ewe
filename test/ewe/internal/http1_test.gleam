@@ -1,0 +1,427 @@
+import ewe
+import ewe/internal/socket
+import gleam/bit_array
+import gleam/erlang/process
+import gleam/http/request
+import gleam/http/response
+import gleam/list
+import gleam/otp/actor
+import gleam/result
+import gleam/string
+
+@external(erlang, "ewe_test_ffi", "shutdown_write")
+fn shutdown_write(socket: socket.Socket) -> Nil
+
+fn receive_to_eof(socket: socket.Socket, acc: BitArray) -> String {
+  case socket.receive_bytes(socket, 2000) {
+    Ok(bytes) -> receive_to_eof(socket, bit_array.append(acc, bytes))
+    Error(socket.Closed) -> {
+      let assert Ok(text) = bit_array.to_string(acc)
+      text
+    }
+    Error(socket.Timeout) -> panic as "connection stayed open"
+    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
+  }
+}
+
+fn serve(
+  handler: fn(request.Request(ewe.Connection)) -> response.Response(ewe.Body),
+) -> Int {
+  let assert Ok(actor.Started(data: ewe.TcpSocketAddress(port:, ..), ..)) =
+    ewe.new(handler) |> ewe.listening_random |> ewe.quiet |> ewe.start
+  port
+}
+
+const next = "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
+// Request dispatch and rejection
+
+pub fn fatal_head_errors_close_before_dispatch_test() -> Nil {
+  let dispatched = process.new_subject()
+  let port =
+    serve(fn(req) {
+      process.send(dispatched, req.path)
+      response.new(200) |> response.set_body(ewe.Empty)
+    })
+  list.each(
+    [
+      #("Host: a b", "400"),
+      #("Host: a\r\nTransfer-Encoding: chunked, gzip", "400"),
+      #("Host: a\r\nTransfer-Encoding: gzip, chunked", "501"),
+      #("Host: a\r\nContent-Length: x", "400"),
+      #("Host: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked", "400"),
+    ],
+    fn(fixture) {
+      let #(fields, status) = fixture
+      let assert Ok(socket) = socket.connect(port)
+      let assert Ok(Nil) =
+        socket.send(socket, <<
+          "GET / HTTP/1.1\r\n",
+          fields:utf8,
+          "\r\n\r\n",
+          next:utf8,
+        >>)
+      let wire = receive_to_eof(socket, <<>>)
+
+      assert string.starts_with(wire, "HTTP/1.1 " <> status <> " ")
+        as {
+          "Unexpected response status for fields: " <> string.inspect(fields)
+        }
+    },
+  )
+  assert process.receive(dispatched, 0) == Error(Nil)
+}
+
+pub fn request_line_limit_returns_414_test() -> Nil {
+  let options =
+    ewe.Http1Options(..ewe.default_http1_options(), max_request_line: 24)
+  let assert Ok(actor.Started(data: ewe.TcpSocketAddress(port:, ..), ..)) =
+    ewe.new(fn(_request) { panic as "overlong request reached the handler" })
+    |> ewe.with_http1(options)
+    |> ewe.listening_random
+    |> ewe.quiet
+    |> ewe.start
+  let assert Ok(socket) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "GET /long-request-target HTTP/1.1\r\nHost: a\r\n\r\n",
+    >>)
+  assert string.starts_with(receive_to_eof(socket, <<>>), "HTTP/1.1 414")
+}
+
+// Connection persistence and pipelining
+
+fn body_handler(
+  req: request.Request(ewe.Connection),
+) -> response.Response(ewe.Body) {
+  case req.path {
+    "/read" ->
+      case ewe.read_body(req, limit: 1024) {
+        Ok(read) -> {
+          let assert Ok(body) = bit_array.to_string(read.body)
+          response.new(200) |> response.set_body(ewe.Text("read:" <> body))
+        }
+        Error(_error) -> response.new(400) |> response.set_body(ewe.Empty)
+      }
+    "/stream" ->
+      response.new(200)
+      |> ewe.stream_response(fn(writer) { ewe.finish_chunk(writer, <<"ok">>) })
+    "/upgrade" ->
+      ewe.websocket(
+        request: req,
+        on_init: fn(_conn, selector) { #(Nil, selector) },
+        handler: fn(_conn, state, _message) { ewe.continue(state) },
+        on_close: fn(_state) { Nil },
+      )
+    "/partial" -> {
+      let assert Ok(ewe.Chunk(<<"a">>, rest)) =
+        ewe.read_body_chunk(req, max_chunk_bytes: 1, limit: 3)
+      let assert Ok(read) = ewe.read_body(rest, limit: 3)
+      let assert Ok(text) = bit_array.to_string(read.body)
+      response.new(200) |> response.set_body(ewe.Text(text))
+    }
+    "/reserved" ->
+      response.Response(
+        status: 200,
+        headers: [
+          #("Content-Length", "999"),
+          #("Transfer-Encoding", "chunked"),
+          #("CoNNection", "close"),
+          #("Date", "yesterday"),
+        ],
+        body: ewe.Text("done"),
+      )
+    path -> response.new(200) |> response.set_body(ewe.Text(path))
+  }
+}
+
+pub fn pipelined_requests_remain_aligned_after_reading_or_streaming_a_body_test() -> Nil {
+  let port = serve(body_handler)
+  list.each(
+    [
+      #("GET /ignore", "", "", "/ignore"),
+      #("GET /stream", "", "", "2\r\nok\r\n0\r\n\r\n"),
+      #("POST /partial", "Content-Length: 3\r\n", "abc", "bc"),
+      #("GET /read", "", "", "read:"),
+      #("POST /read", "Content-Length: 0\r\n", "", "read:"),
+      #("POST /read", "Content-Length: 3\r\n", "abc", "read:abc"),
+      #(
+        "POST /read",
+        "Transfer-Encoding: chunked\r\n",
+        "3 ; x = \"a;b\"\r\nabc\r\n0\r\nx-tail: done\r\n\r\n",
+        "read:abc",
+      ),
+    ],
+    fn(fixture) {
+      let #(line, fields, body, expected) = fixture
+      let assert Ok(socket) = socket.connect(port)
+      let assert Ok(Nil) =
+        socket.send(socket, <<
+          line:utf8,
+          " HTTP/1.1\r\nHost: a\r\n",
+          fields:utf8,
+          "\r\n",
+          body:utf8,
+          next:utf8,
+        >>)
+      let wire = receive_to_eof(socket, <<>>)
+
+      assert string.contains(wire, "\r\n\r\n" <> expected <> "HTTP/1.1 200")
+      assert string.ends_with(wire, "\r\n\r\n/next")
+    },
+  )
+}
+
+pub fn connection_close_skips_buffered_request_test() -> Nil {
+  let dispatched = process.new_subject()
+  let port =
+    serve(fn(req) {
+      process.send(dispatched, req.path)
+      response.new(200) |> response.set_body(ewe.Text(req.path))
+    })
+  let assert Ok(socket) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "GET /close HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+      next:utf8,
+    >>)
+  let wire = receive_to_eof(socket, <<>>)
+
+  assert string.starts_with(wire, "HTTP/1.1 200")
+  assert string.ends_with(wire, "\r\n\r\n/close")
+  assert process.receive(dispatched, 0) == Ok("/close")
+  assert process.receive(dispatched, 0) == Error(Nil)
+}
+
+// Responses and upgrades
+
+pub fn reserved_response_fields_are_generated_by_the_server_test() -> Nil {
+  let port = serve(body_handler)
+  let assert Ok(socket) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(socket, <<"GET /reserved HTTP/1.1\r\nHost: a\r\n\r\n">>)
+  let wire = receive_to_eof(socket, <<>>) |> string.lowercase
+
+  let content_lengths =
+    string.split(wire, "\r\n")
+    |> list.filter(string.starts_with(_, "content-length:"))
+
+  assert content_lengths == ["content-length: 4"]
+  assert string.contains(wire, "connection: close\r\n")
+  assert !string.contains(wire, "transfer-encoding:")
+  assert !string.contains(wire, "yesterday")
+}
+
+pub fn websocket_upgrade_without_a_request_body_returns_101_test() -> Nil {
+  let port = serve(body_handler)
+  let assert Ok(socket) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    >>)
+  read_prefix(socket, <<"HTTP/1.1 101 Switching Protocols\r\n">>, <<>>)
+  shutdown_write(socket)
+}
+
+pub fn successful_connect_requires_tunnel_support_test() -> Nil {
+  let port =
+    serve(fn(req) {
+      let status = case req.host {
+        "refused.example" -> 403
+        _host -> 200
+      }
+      response.new(status) |> response.set_body(ewe.Text("handler response"))
+    })
+  list.each(
+    [#("tunnel.example", "501", False), #("refused.example", "403", True)],
+    fn(fixture) {
+      let #(host, status, keeps_body) = fixture
+      let assert Ok(socket) = socket.connect(port)
+      let assert Ok(Nil) =
+        socket.send(socket, <<
+          "CONNECT ", host:utf8, ":443 HTTP/1.1\r\nHost: ", host:utf8,
+          ":443\r\nConnection: close\r\n\r\n",
+        >>)
+      let wire = receive_to_eof(socket, <<>>)
+
+      assert string.starts_with(wire, "HTTP/1.1 " <> status)
+      assert string.ends_with(wire, "handler response") == keeps_body
+    },
+  )
+}
+
+pub fn reset_content_keeps_the_next_response_aligned_test() -> Nil {
+  let port =
+    serve(fn(req) {
+      case req.path {
+        "/reset" ->
+          response.new(205) |> response.set_body(ewe.Text("discard this"))
+        _path -> response.new(200) |> response.set_body(ewe.Text("next"))
+      }
+    })
+  let assert Ok(socket) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "GET /reset HTTP/1.1\r\nHost: a\r\n\r\n",
+      next:utf8,
+    >>)
+  let wire = receive_to_eof(socket, <<>>)
+
+  assert string.starts_with(wire, "HTTP/1.1 205")
+  assert string.contains(wire, "content-length: 0\r\n")
+  assert string.contains(wire, "\r\n\r\nHTTP/1.1 200")
+  assert string.ends_with(wire, "\r\n\r\nnext")
+}
+
+// Request body reads
+
+fn serve_body_reader(
+  limit: Int,
+) -> #(Int, process.Subject(Result(Nil, ewe.BodyError))) {
+  let outcome = process.new_subject()
+  let port =
+    serve(fn(req) {
+      let read = ewe.read_body(req, limit:)
+      process.send(outcome, result.replace(read, Nil))
+
+      let status = case read {
+        Ok(_request) -> 200
+        Error(ewe.InvalidBody) -> 400
+        Error(ewe.BodyTooLarge) -> 413
+      }
+
+      response.new(status) |> response.set_body(ewe.Empty)
+    })
+
+  #(port, outcome)
+}
+
+pub fn truncated_fixed_and_chunked_bodies_return_invalid_body_test() -> Nil {
+  let #(port, outcome) = serve_body_reader(1024)
+
+  list.each(
+    [
+      #("Content-Length: 3", "ab"),
+      #("Transfer-Encoding: chunked", "3\r\nab"),
+    ],
+    fn(fixture) {
+      let #(framing, partial_body) = fixture
+      let assert Ok(socket) = socket.connect(port)
+
+      let assert Ok(Nil) =
+        socket.send(socket, <<
+          "POST / HTTP/1.1\r\nHost: a\r\n", framing:utf8, "\r\n\r\n",
+          partial_body:utf8,
+        >>)
+      shutdown_write(socket)
+
+      let result = process.receive(outcome, 2000)
+      let _response = receive_to_eof(socket, <<>>)
+
+      assert result == Ok(Error(ewe.InvalidBody))
+    },
+  )
+}
+
+pub fn malformed_chunk_extension_returns_invalid_body_and_400_test() -> Nil {
+  let #(port, outcome) = serve_body_reader(1024)
+  let assert Ok(socket) = socket.connect(port)
+
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+      "1;=\r\na\r\n0\r\n\r\n",
+    >>)
+  let wire = receive_to_eof(socket, <<>>)
+
+  assert process.receive(outcome, 2000) == Ok(Error(ewe.InvalidBody))
+  assert string.starts_with(wire, "HTTP/1.1 400 ")
+}
+
+pub fn declared_body_above_the_read_limit_returns_body_too_large_test() -> Nil {
+  let #(port, outcome) = serve_body_reader(2)
+  let assert Ok(socket) = socket.connect(port)
+
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+    >>)
+  let wire = receive_to_eof(socket, <<>>)
+
+  assert process.receive(outcome, 2000) == Ok(Error(ewe.BodyTooLarge))
+  assert string.starts_with(wire, "HTTP/1.1 413 ")
+}
+
+fn read_prefix(socket: socket.Socket, prefix: BitArray, acc: BitArray) -> Nil {
+  case bit_array.byte_size(acc) >= bit_array.byte_size(prefix) {
+    True -> {
+      assert bit_array.starts_with(acc, prefix)
+    }
+    False -> {
+      let assert Ok(data) = socket.receive_bytes(socket, 2000)
+      read_prefix(socket, prefix, bit_array.append(acc, data))
+    }
+  }
+}
+
+pub fn continue_is_sent_before_reading_the_delayed_body_test() -> Nil {
+  let port = serve(body_handler)
+  list.each(
+    [
+      "Expect: 100-continue",
+      "Expect: extension=\"one,two\", 100-Continue",
+      "Expect: 100-continue\r\nExpect: extension",
+    ],
+    fn(expectation) {
+      let assert Ok(socket) = socket.connect(port)
+      let assert Ok(Nil) =
+        socket.send(socket, <<
+          "POST /read HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n",
+          expectation:utf8, "\r\n\r\n",
+        >>)
+      read_prefix(socket, <<"HTTP/1.1 100 Continue\r\n\r\n">>, <<>>)
+      let assert Ok(Nil) = socket.send(socket, <<"abc", next:utf8>>)
+      let wire = receive_to_eof(socket, <<>>)
+
+      assert string.contains(wire, "read:abcHTTP/1.1 200")
+      assert string.ends_with(wire, "/next")
+    },
+  )
+}
+
+pub fn chunked_body_reads_append_trailers_after_original_headers_test() -> Nil {
+  let port =
+    serve(fn(req) {
+      let trailers = [#("x-original", "trailer"), #("x-tail", "done")]
+      assert request.get_header(req, "x-tail") == Error(Nil)
+      let headers = case req.path {
+        "/all" -> {
+          let assert Ok(read) = ewe.read_body(req, limit: 3)
+          assert read.body == <<"abc">>
+          read.headers
+        }
+        _path -> {
+          let assert Ok(ewe.Chunk(<<"abc">>, remaining)) =
+            ewe.read_body_chunk(req, max_chunk_bytes: 3, limit: 3)
+          let assert Ok(ewe.Done(done)) =
+            ewe.read_body_chunk(remaining, max_chunk_bytes: 3, limit: 3)
+          done.headers
+        }
+      }
+      assert headers == list.append(req.headers, trailers)
+      response.new(200) |> response.set_body(ewe.Text("done"))
+    })
+
+  list.each(["/all", "/chunks"], fn(path) {
+    let assert Ok(socket) = socket.connect(port)
+    let assert Ok(Nil) =
+      socket.send(socket, <<
+        "POST ", path:utf8, " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n",
+        "Transfer-Encoding: chunked\r\nX-Original: head\r\n\r\n",
+        "3\r\nabc\r\n0\r\nX-Original: trailer\r\nX-Tail: done\r\n\r\n",
+      >>)
+    let wire = receive_to_eof(socket, <<>>)
+    assert string.starts_with(wire, "HTTP/1.1 200")
+    assert string.ends_with(wire, "\r\n\r\ndone")
+  })
+}

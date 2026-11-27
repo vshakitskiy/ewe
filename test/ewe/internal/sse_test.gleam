@@ -16,21 +16,21 @@ fn data(value: String) -> sse.Event {
   sse.Event(..sse.new(), data: Some(value))
 }
 
-pub fn multiline_data_becomes_repeated_fields_test() {
+pub fn multiline_data_becomes_repeated_fields_test() -> Nil {
   assert encode(data("one\ntwo\nthree"))
     == "data: one\ndata: two\ndata: three\n\n"
 }
 
-pub fn crlf_counts_as_one_break_test() {
+pub fn crlf_counts_as_one_break_test() -> Nil {
   assert encode(data("one\r\ntwo")) == "data: one\ndata: two\n\n"
-    as "CRLF must match before the bare CR, or it would split twice"
+    as "CRLF is a single line break."
 }
 
-pub fn lone_cr_counts_as_a_break_test() {
+pub fn lone_cr_counts_as_a_break_test() -> Nil {
   assert encode(data("one\rtwo")) == "data: one\ndata: two\n\n"
 }
 
-pub fn breaks_are_stripped_from_single_line_fields_test() {
+pub fn breaks_are_stripped_from_single_line_fields_test() -> Nil {
   let event =
     sse.Event(
       ..data("payload"),
@@ -39,5 +39,5 @@ pub fn breaks_are_stripped_from_single_line_fields_test() {
     )
 
   assert encode(event) == "event: updata: forged\nid: ab\ndata: payload\n\n"
-    as "a break in a single-line field could otherwise forge another field"
+    as "Event names and IDs must stay on one line."
 }

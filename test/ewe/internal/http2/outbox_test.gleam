@@ -11,7 +11,7 @@ fn take(
   #(bytes_tree.to_bit_array(bytes), size, last, rest)
 }
 
-pub fn small_pieces_are_joined_into_one_frame_test() {
+pub fn small_pieces_are_joined_into_one_frame_test() -> Nil {
   let box =
     outbox.new()
     |> outbox.push(outbox.bytes(<<"ab">>))
@@ -19,30 +19,33 @@ pub fn small_pieces_are_joined_into_one_frame_test() {
     |> outbox.push(outbox.bytes(<<"ef">>))
 
   let #(bytes, size, last, rest) = take(box, 5)
+
   assert bytes == <<"abcde">>
   assert size == 5
   assert !last
   assert outbox.size(rest) == 1
 
   let #(bytes, _size, _last, rest) = take(rest, 5)
+
   assert bytes == <<"f">>
   assert outbox.size(rest) == 0
 }
 
-pub fn the_last_piece_of_a_finished_body_ends_it_test() {
+pub fn the_last_piece_of_a_finished_body_ends_it_test() -> Nil {
   let box =
     outbox.new()
     |> outbox.push(outbox.bytes(<<"abcdef">>))
     |> outbox.finish
 
-  let #(_bytes, _size, last, rest) = take(box, 4)
-  assert !last
-  let #(bytes, _size, last, _rest) = take(rest, 4)
-  assert bytes == <<"ef">>
-  assert last
+  let #(_first, _first_size, first_is_final, rest) = take(box, 4)
+  let #(final, _final_size, final_is_final, _empty) = take(rest, 4)
+
+  assert !first_is_final
+  assert final == <<"ef">>
+  assert final_is_final
 }
 
-pub fn a_file_is_read_into_memory_for_small_frames_test() {
+pub fn a_file_is_read_into_memory_for_small_frames_test() -> Nil {
   let assert Ok(handle) = file.open("gleam.toml")
   let assert Ok(expected) = file.read_range("gleam.toml", 5, 20)
   let box =
@@ -51,8 +54,10 @@ pub fn a_file_is_read_into_memory_for_small_frames_test() {
     |> outbox.finish
 
   let #(first, _size, last, rest) = take(box, 12)
+
   assert !last
   let #(second, _size, last, rest) = take(rest, 12)
+
   assert last
   assert outbox.size(rest) == 0
   assert <<first:bits, second:bits>> == expected
@@ -60,7 +65,7 @@ pub fn a_file_is_read_into_memory_for_small_frames_test() {
   file.close(handle)
 }
 
-pub fn a_file_is_sent_from_disk_for_large_frames_test() {
+pub fn a_file_is_sent_from_disk_for_large_frames_test() -> Nil {
   let assert Ok(handle) = file.open("gleam.toml")
   let box =
     outbox.new()

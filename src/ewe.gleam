@@ -1247,8 +1247,8 @@ fn from_internal_http1_body_error(error: http1.BodyError) -> BodyError {
 
 /// Read the entire request body into memory up to the given limit in bytes.
 ///
-/// Any trailer fields a chunked request ends with are appended to the returned
-/// request's headers.
+/// Trailer fields are appended after the original headers in the returned 
+/// request.
 ///
 /// Use `read_body_chunk` instead if the body may be too large to hold in memory.
 ///
@@ -1301,7 +1301,7 @@ pub type ReadEvent {
   Chunk(data: BitArray, request: request.Request(Connection))
   /// The body has been read to the end.
   ///
-  /// Any trailer fields are appended to the request's headers and the request
+  /// Trailer fields are appended after the original headers. The request
   /// no longer carries a connection.
   Done(request: request.Request(Nil))
 }

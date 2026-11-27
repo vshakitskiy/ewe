@@ -5,6 +5,27 @@ import gleam/http
 import gleam/list
 import gleam/option
 import gleam/result
+import gleam/string
+import gleam/uri
+
+const ascii_zero = 48
+
+const ascii_nine = 57
+
+const ascii_upper_a = 65
+
+const ascii_upper_z = 90
+
+const ascii_lower_a = 97
+
+const ascii_lower_z = 122
+
+const ascii_space = 32
+
+const ascii_delete = 127
+
+// Space plus the fixed-width HTTP-version.
+const version_suffix_size = 9
 
 pub type Version {
   Http10
@@ -183,7 +204,10 @@ fn parse_request_line(
 
   use #(target, version) <- try_step(parse_target_version(target_and_version))
 
-  StepDone(#(method, target, version, remaining))
+  case valid_request_target(target) {
+    True -> StepDone(#(method, target, version, remaining))
+    False -> ParseError(BadTarget)
+  }
 }
 
 fn skip_empty_line(buffer: BitArray) -> BitArray {
@@ -214,7 +238,7 @@ fn parse_other_method(line: BitArray) -> Step(#(http.Method, BitArray)) {
     Ok(position) ->
       case line {
         <<name:bytes-size(position), " ", remaining:bits>> ->
-          case bit_array_to_string(name) {
+          case bit_array.to_string(name) {
             Error(Nil) -> ParseError(BadMethod)
             Ok(name) ->
               case http.parse_method(name) {
@@ -230,17 +254,20 @@ fn parse_other_method(line: BitArray) -> Step(#(http.Method, BitArray)) {
 fn parse_target_version(bits: BitArray) -> Step(#(BitArray, Version)) {
   let size = bit_array.byte_size(bits)
 
-  case size < 10 {
+  case size <= version_suffix_size {
     True -> ParseError(BadRequestLine)
     False -> {
-      let target_size = size - 9
+      let target_size = size - version_suffix_size
       case bits {
         <<target:bytes-size(target_size), " HTTP/1.1">> ->
           StepDone(#(target, Http11))
         <<target:bytes-size(target_size), " HTTP/1.0">> ->
           StepDone(#(target, Http10))
         <<_target:bytes-size(target_size), " HTTP/", major, ".", minor>>
-          if major >= 48 && major <= 57 && minor >= 48 && minor <= 57
+          if major >= ascii_zero
+          && major <= ascii_nine
+          && minor >= ascii_zero
+          && minor <= ascii_nine
         -> ParseError(UnsupportedVersion)
         _bits -> ParseError(BadVersion)
       }
@@ -274,7 +301,7 @@ fn split_target(target: BitArray) -> Step(#(String, option.Option(String))) {
 }
 
 fn decode_component(bits: BitArray, on_error: ParseError) -> Step(String) {
-  case bit_array_to_string(bits) {
+  case bit_array.to_string(bits) {
     Ok(value) -> StepDone(value)
     Error(Nil) -> ParseError(on_error)
   }
@@ -295,19 +322,19 @@ fn resolve_target(
 ) -> Step(#(String, option.Option(Int), String, option.Option(String))) {
   case method {
     http.Connect ->
-      case target.split_host_port(target) {
-        Ok(#(host, option.Some(_port) as port)) ->
-          case bit_array_to_string(host) {
+      case split_authority_host(target) {
+        Ok(#(host, option.Some(_port) as port)) if host != <<>> -> {
+          use _header_host <- try_step(resolve_host(version, header_host))
+          case bit_array.to_string(host) {
             Ok(host) -> StepDone(#(host, port, "", option.None))
             Error(Nil) -> ParseError(BadTarget)
           }
-        Ok(#(_host, option.None)) -> ParseError(BadTarget)
+        }
+        Ok(_invalid_authority) -> ParseError(BadTarget)
         Error(Nil) -> ParseError(BadTarget)
       }
     _method -> {
-      use #(authority, origin) <- try_step(split_absolute_form(target))
-      use #(path, query) <- try_step(split_target(origin))
-      use path <- try_step(validate_path(method, path))
+      use #(authority, path, query) <- try_step(resolve_path(target, method))
       use header_host <- try_step(resolve_host(version, header_host))
       let #(host, port) = option.unwrap(authority, header_host)
       StepDone(#(host, port, path, query))
@@ -315,18 +342,69 @@ fn resolve_target(
   }
 }
 
-fn split_absolute_form(
+fn resolve_path(
   target: BitArray,
-) -> Step(#(option.Option(#(String, option.Option(Int))), BitArray)) {
+  method: http.Method,
+) -> Step(
+  #(option.Option(#(String, option.Option(Int))), String, option.Option(String)),
+) {
+  let http_scheme_size = 4
+  let https_scheme_size = 5
+
   case target {
-    <<"/", _path:bits>> -> StepDone(#(option.None, target))
-    <<scheme:bytes-size(4), "://", remaining:bits>>
-    | <<scheme:bytes-size(5), "://", remaining:bits>> ->
+    <<"/", _path:bits>> | <<"*">> ->
+      resolve_origin_path(target, method, option.None)
+    <<scheme:bytes-size(http_scheme_size), "://", remaining:bits>>
+    | <<scheme:bytes-size(https_scheme_size), "://", remaining:bits>> ->
       case lowercase_ascii(scheme) {
-        <<"http">> | <<"https">> -> split_authority(remaining)
-        _scheme -> ParseError(BadTarget)
+        <<"http">> | <<"https">> -> {
+          use #(authority, origin) <- try_step(split_authority(remaining))
+          resolve_origin_path(origin, method, authority)
+        }
+        _scheme -> resolve_other_absolute_uri(target)
       }
-    _target -> StepDone(#(option.None, target))
+    _target -> resolve_other_absolute_uri(target)
+  }
+}
+
+fn resolve_origin_path(
+  origin: BitArray,
+  method: http.Method,
+  authority: option.Option(#(String, option.Option(Int))),
+) -> Step(
+  #(option.Option(#(String, option.Option(Int))), String, option.Option(String)),
+) {
+  use #(path, query) <- try_step(split_target(origin))
+  use path <- try_step(validate_path(method, path))
+  StepDone(#(authority, path, query))
+}
+
+fn resolve_other_absolute_uri(
+  target: BitArray,
+) -> Step(
+  #(option.Option(#(String, option.Option(Int))), String, option.Option(String)),
+) {
+  use text <- try_step(decode_component(target, BadTarget))
+  case uri.parse(text) {
+    Ok(uri.Uri(
+      scheme: option.Some(scheme),
+      userinfo: option.None,
+      fragment: option.None,
+      host:,
+      port:,
+      path:,
+      query:,
+    ))
+      if scheme != "http" && scheme != "https"
+    -> {
+      let host = option.unwrap(host, "")
+      let host = case string.contains(host, ":") {
+        True -> "[" <> host <> "]"
+        False -> host
+      }
+      StepDone(#(option.Some(#(host, port)), path, query))
+    }
+    Ok(_uri) | Error(Nil) -> ParseError(BadTarget)
   }
 }
 
@@ -338,12 +416,12 @@ fn split_authority(
 
   case bits {
     <<authority:bytes-size(position), origin:bits>> ->
-      case target.parse_authority(authority) {
-        Ok(#(host, port)) -> {
+      case split_authority_host(authority) {
+        Ok(#(host, port)) if host != <<>> -> {
           use host <- try_step(decode_component(host, BadTarget))
           StepDone(#(option.Some(#(host, port)), origin_form(origin)))
         }
-        Error(Nil) -> ParseError(BadTarget)
+        Ok(_empty_host) | Error(Nil) -> ParseError(BadTarget)
       }
     _bits -> ParseError(BadTarget)
   }
@@ -376,6 +454,7 @@ pub type ConnectionIntent {
 pub type TransferEncoding {
   NoTransferEncoding
   ChunkedFinal
+  UnsupportedBeforeChunked
   UnsupportedFinal
 }
 
@@ -411,7 +490,11 @@ pub fn initial_header_state() -> HeaderState {
 
 fn resolve_metadata(state: HeaderState, version: Version) -> Step(Metadata) {
   case state.content_length, state.transfer_encoding {
-    _length, UnsupportedFinal -> ParseError(UnsupportedTransferEncoding)
+    _length, UnsupportedFinal -> ParseError(AmbiguousFraming)
+    option.Some(_length), UnsupportedBeforeChunked ->
+      ParseError(AmbiguousFraming)
+    option.None, UnsupportedBeforeChunked ->
+      ParseError(UnsupportedTransferEncoding)
     option.Some(_length), ChunkedFinal -> ParseError(AmbiguousFraming)
     option.Some(length), NoTransferEncoding ->
       StepDone(complete_metadata(state, version, http1.Fixed(length)))
@@ -480,7 +563,7 @@ pub fn parse_headers(
         Ok(#(name, value)) ->
           case is_field_value(value) {
             True -> {
-              let name = unsafe_to_string(lowercase_ascii(name))
+              let name = unsafe_to_string(name)
               case classify(name, value, state) {
                 StepDone(state) -> {
                   let header = #(name, unsafe_to_string(value))
@@ -526,9 +609,14 @@ fn classify(
     "transfer-encoding" -> {
       let transfer_encoding = case
         state.transfer_encoding,
-        value |> lowercase_ascii |> tokens
+        value
+        |> lowercase_ascii
+        |> tokens
+        |> list.filter(fn(token) { token != <<>> })
+        |> list.reverse
       {
         NoTransferEncoding, [<<"chunked">>] -> ChunkedFinal
+        _previous, [<<"chunked">>, ..] -> UnsupportedBeforeChunked
         _transfer_encoding, _codings -> UnsupportedFinal
       }
       StepDone(HeaderState(..state, transfer_encoding:))
@@ -540,7 +628,8 @@ fn classify(
         list.contains(requested, <<"keep-alive">>)
       {
         True, _keep_alive -> RequestedClose
-        False, True -> RequestedKeepAlive
+        False, True if state.connection != RequestedClose -> RequestedKeepAlive
+        False, True -> RequestedClose
         False, False -> state.connection
       }
       let connection_upgrade =
@@ -570,14 +659,16 @@ fn classify(
       StepDone(HeaderState(..state, websocket_extensions: option.Some(lowered)))
     }
     "expect" -> {
-      let expect_continue = lowercase_ascii(value) == <<"100-continue">>
+      let expect_continue =
+        state.expect_continue
+        || has_continue_expectation(lowercase_ascii(value))
       StepDone(HeaderState(..state, expect_continue:))
     }
     "host" ->
       case state.host {
         option.Some(_host) -> ParseError(DuplicateHost)
         option.None ->
-          case target.split_host_port(value) {
+          case split_authority_host(value) {
             Ok(#(host, port)) -> {
               let host = option.Some(#(unsafe_to_string(host), port))
               StepDone(HeaderState(..state, host:))
@@ -610,6 +701,29 @@ pub fn extract_line(
   }
 }
 
+fn has_continue_expectation(value: BitArray) -> Bool {
+  case value {
+    <<" ", rest:bits>> | <<"\t", rest:bits>> -> has_continue_expectation(rest)
+    <<"100-continue", rest:bits>> ->
+      case trim_whitespace(rest) {
+        <<>> | <<",", _remaining:bits>> -> True
+        remaining -> next_expectation(remaining, False)
+      }
+    _other -> next_expectation(value, False)
+  }
+}
+
+// Extension expectations can contain commas inside quoted values.
+fn next_expectation(value: BitArray, quoted: Bool) -> Bool {
+  case value {
+    <<",", rest:bits>> if !quoted -> has_continue_expectation(rest)
+    <<"\\", _escaped, rest:bits>> if quoted -> next_expectation(rest, quoted)
+    <<"\"", rest:bits>> -> next_expectation(rest, !quoted)
+    <<_byte, rest:bits>> -> next_expectation(rest, quoted)
+    _end -> False
+  }
+}
+
 pub fn tokens(value: BitArray) -> List(BitArray) {
   split_comma(value) |> list.map(trim_whitespace)
 }
@@ -630,10 +744,73 @@ fn find_authority_end(bits: BitArray) -> Result(Int, Nil)
 @external(erlang, "ewe_ffi", "split_line")
 fn split_line(buffer: BitArray, max_len: Int) -> Line
 
-@external(erlang, "ewe_ffi", "split_field")
-fn split_field(line: BitArray) -> Result(#(BitArray, BitArray), Nil)
+fn split_field(line: BitArray) -> Result(#(BitArray, BitArray), Nil) {
+  case line {
+    <<"Host:", value:bits>> | <<"host:", value:bits>> ->
+      Ok(#(<<"host">>, trim_whitespace(value)))
+    <<"Connection:", value:bits>> | <<"connection:", value:bits>> ->
+      Ok(#(<<"connection">>, trim_whitespace(value)))
+    <<"User-Agent:", value:bits>> | <<"user-agent:", value:bits>> ->
+      Ok(#(<<"user-agent">>, trim_whitespace(value)))
+    <<"Accept:", value:bits>> | <<"accept:", value:bits>> ->
+      Ok(#(<<"accept">>, trim_whitespace(value)))
+    <<"Accept-Encoding:", value:bits>> | <<"accept-encoding:", value:bits>> ->
+      Ok(#(<<"accept-encoding">>, trim_whitespace(value)))
+    <<"Accept-Language:", value:bits>> | <<"accept-language:", value:bits>> ->
+      Ok(#(<<"accept-language">>, trim_whitespace(value)))
+    <<"Cache-Control:", value:bits>> | <<"cache-control:", value:bits>> ->
+      Ok(#(<<"cache-control">>, trim_whitespace(value)))
+    <<"Referer:", value:bits>> | <<"referer:", value:bits>> ->
+      Ok(#(<<"referer">>, trim_whitespace(value)))
+    <<"Cookie:", value:bits>> | <<"cookie:", value:bits>> ->
+      Ok(#(<<"cookie">>, trim_whitespace(value)))
+    <<"Transfer-Encoding:", value:bits>>
+    | <<"transfer-encoding:", value:bits>> ->
+      Ok(#(<<"transfer-encoding">>, trim_whitespace(value)))
+    <<"Content-Length:", value:bits>> | <<"content-length:", value:bits>> ->
+      Ok(#(<<"content-length">>, trim_whitespace(value)))
+    _other -> scan_name(line, line, 0)
+  }
+}
 
-@external(erlang, "ewe_ffi", "is_field_value")
+fn scan_name(
+  rest: BitArray,
+  line: BitArray,
+  length: Int,
+) -> Result(#(BitArray, BitArray), Nil) {
+  case rest {
+    <<":", value:bits>> if length > 0 -> {
+      let assert Ok(name) = bit_array.slice(line, 0, length)
+      Ok(#(lowercase_ascii(name), trim_whitespace(value)))
+    }
+    <<byte, tail:bits>>
+      if byte >= ascii_zero
+      && byte <= ascii_nine
+      || byte >= ascii_upper_a
+      && byte <= ascii_upper_z
+      || byte >= ascii_lower_a
+      && byte <= ascii_lower_z
+    -> scan_name(tail, line, length + 1)
+    <<"!", tail:bits>>
+    | <<"#", tail:bits>>
+    | <<"$", tail:bits>>
+    | <<"%", tail:bits>>
+    | <<"&", tail:bits>>
+    | <<"'", tail:bits>>
+    | <<"*", tail:bits>>
+    | <<"+", tail:bits>>
+    | <<"-", tail:bits>>
+    | <<".", tail:bits>>
+    | <<"^", tail:bits>>
+    | <<"`", tail:bits>>
+    | <<"_", tail:bits>>
+    | <<"|", tail:bits>>
+    | <<"~", tail:bits>> -> scan_name(tail, line, length + 1)
+    _invalid -> Error(Nil)
+  }
+}
+
+@external(erlang, "ewe_ffi", "is_request_field_value")
 fn is_field_value(value: BitArray) -> Bool
 
 @external(erlang, "ewe_ffi", "trim_whitespace")
@@ -648,8 +825,25 @@ fn split_comma(bits: BitArray) -> List(BitArray)
 @external(erlang, "ewe_ffi", "lowercase_ascii")
 pub fn lowercase_ascii(bits: BitArray) -> BitArray
 
-@external(erlang, "ewe_ffi", "bit_array_to_string")
-fn bit_array_to_string(bits: BitArray) -> Result(String, Nil)
-
 @external(erlang, "ewe_ffi", "identity")
 fn unsafe_to_string(bits: BitArray) -> String
+
+fn valid_request_target(target: BitArray) -> Bool {
+  case target {
+    <<"#", _fragment:bits>> -> False
+    <<byte, rest:bits>> if byte > ascii_space && byte != ascii_delete ->
+      valid_request_target(rest)
+    <<>> -> True
+    _invalid -> False
+  }
+}
+
+fn split_authority_host(
+  value: BitArray,
+) -> Result(#(BitArray, option.Option(Int)), Nil) {
+  use parsed <- result.try(target.split_host_port(value))
+  case target.is_valid_uri_host(parsed.0) {
+    True -> Ok(parsed)
+    False -> Error(Nil)
+  }
+}

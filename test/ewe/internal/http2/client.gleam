@@ -1,6 +1,7 @@
 import alpacki
 import ewe
 import ewe/internal/http2/frame
+import ewe/internal/socket
 import gleam/bit_array
 import gleam/erlang/process
 import gleam/http/request
@@ -10,16 +11,9 @@ import gleam/list
 import gleam/option.{None}
 import gleam/otp/actor
 
-pub type Socket
-
-pub type RecvError {
-  Timeout
-  Closed
-}
-
 pub type Client {
   Client(
-    socket: Socket,
+    socket: socket.Socket,
     buffer: BitArray,
     decoder: alpacki.DynamicTable,
     encoder: alpacki.DynamicTable,
@@ -42,18 +36,22 @@ pub fn serve_with(
   handler: fn(request.Request(ewe.Connection)) -> response.Response(ewe.Body),
   options: ewe.Http2Options,
 ) -> Int {
+  ewe.new(handler)
+  |> ewe.with_http2(options)
+  |> start_server
+}
+
+pub fn start_server(builder: ewe.Builder) -> Int {
   let assert Ok(actor.Started(data: ewe.TcpSocketAddress(port:, ..), ..)) =
-    ewe.new(handler)
-    |> ewe.listening_random
+    ewe.listening_random(builder)
     |> ewe.quiet
-    |> ewe.with_http2(options)
     |> ewe.start
 
   port
 }
 
 pub fn connect(port: Int) -> Client {
-  let assert Ok(socket) = tcp_connect(port)
+  let assert Ok(socket) = socket.connect(port)
   let client =
     Client(
       socket:,
@@ -83,7 +81,7 @@ pub fn send(client: Client, sent: frame.Frame) -> Client {
 }
 
 fn send_bits(client: Client, bits: BitArray) -> Client {
-  let assert Ok(Nil) = tcp_send(client.socket, bits)
+  let assert Ok(Nil) = socket.send(client.socket, bits)
   client
 }
 
@@ -93,9 +91,10 @@ pub fn encode_fields(
 ) -> #(BitArray, Client) {
   let fields =
     list.map(fields, fn(field) {
+      let #(name, value) = field
       alpacki.HeaderField(
-        <<field.0:utf8>>,
-        <<field.1:utf8>>,
+        bit_array.from_string(name),
+        bit_array.from_string(value),
         alpacki.WithIndexing,
       )
     })
@@ -157,11 +156,11 @@ pub fn receive_any(client: Client) -> #(frame.Frame, Client) {
 fn try_receive(
   client: Client,
   timeout: Int,
-) -> Result(#(frame.Frame, Client), RecvError) {
+) -> Result(#(frame.Frame, Client), socket.ReceiveError) {
   case frame.decode(client.buffer, frame.max_frame_size) {
     frame.Decoded(frame:, rest:) -> Ok(#(frame, Client(..client, buffer: rest)))
     frame.NeedMoreData ->
-      case tcp_recv(client.socket, timeout) {
+      case socket.receive_bytes(client.socket, timeout) {
         Ok(bytes) ->
           Client(..client, buffer: <<client.buffer:bits, bytes:bits>>)
           |> try_receive(timeout)
@@ -195,16 +194,18 @@ pub fn skip_until(
 
 pub fn is_closed(client: Client) -> Bool {
   case try_receive(client, 2000) {
-    Error(Closed) -> True
-    Error(Timeout) -> False
+    Error(socket.Closed) -> True
+    Error(socket.Timeout) -> False
+    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
     Ok(#(_frame, client)) -> is_closed(client)
   }
 }
 
 pub fn is_quiet(client: Client) -> Bool {
   case try_receive(client, 200) {
-    Error(Timeout) -> True
-    Error(Closed) | Ok(_frame) -> False
+    Error(socket.Timeout) -> True
+    Error(socket.Closed) | Ok(_frame) -> False
+    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
   }
 }
 
@@ -282,8 +283,9 @@ fn decode_block(
       )) = alpacki.decode_header_block(block, client.decoder)
       let fields =
         list.map(fields, fn(field) {
-          let assert Ok(name) = bit_array.to_string(field.0)
-          let assert Ok(value) = bit_array.to_string(field.1)
+          let #(name, value) = field
+          let assert Ok(name) = bit_array.to_string(name)
+          let assert Ok(value) = bit_array.to_string(value)
           #(name, value)
         })
 
@@ -297,7 +299,7 @@ fn credit(client: Client, stream_id: Int, size: Int) -> Client {
     0 -> client
     _size -> {
       let _sent =
-        tcp_send(client.socket, <<
+        socket.send(client.socket, <<
           frame.encode(frame.WindowUpdate(0, size)):bits,
           frame.encode(frame.WindowUpdate(stream_id, size)):bits,
         >>)
@@ -307,7 +309,7 @@ fn credit(client: Client, stream_id: Int, size: Int) -> Client {
 }
 
 pub fn close(client: Client) -> Nil {
-  tcp_close(client.socket)
+  socket.close(client.socket)
 }
 
 pub fn wait_until(condition: fn() -> Bool, tries: Int) -> Bool {
@@ -320,15 +322,3 @@ pub fn wait_until(condition: fn() -> Bool, tries: Int) -> Bool {
     }
   }
 }
-
-@external(erlang, "ewe_http2_client_ffi", "connect")
-fn tcp_connect(port: Int) -> Result(Socket, Nil)
-
-@external(erlang, "ewe_http2_client_ffi", "send")
-fn tcp_send(socket: Socket, bits: BitArray) -> Result(Nil, Nil)
-
-@external(erlang, "ewe_http2_client_ffi", "recv")
-fn tcp_recv(socket: Socket, timeout: Int) -> Result(BitArray, RecvError)
-
-@external(erlang, "ewe_http2_client_ffi", "close")
-fn tcp_close(socket: Socket) -> Nil

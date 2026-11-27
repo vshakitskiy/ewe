@@ -11,10 +11,6 @@ import gleam/option
 import gleam/result
 import gleam/string
 
-fn head(headers: List(#(String, String)), body: connection.Body) -> String {
-  encode(200, headers, body).0
-}
-
 fn encode(
   status: Int,
   headers: List(#(String, String)),
@@ -37,21 +33,25 @@ fn encode(
   #(text, encoded.remainder)
 }
 
-fn occurrences(haystack: String, needle: String) -> Int {
-  list.length(string.split(haystack, needle)) - 1
+// Response heads and body policy
+
+pub fn handler_content_length_is_dropped_test() -> Nil {
+  let #(head, _remainder) =
+    encode(200, [#("content-length", "999")], connection.Text("hello"))
+  let length_fields =
+    string.split(head, "\r\n")
+    |> list.filter(string.starts_with(_, "content-length:"))
+
+  assert length_fields == ["content-length: 5"]
 }
 
-pub fn handler_content_length_is_dropped_test() {
-  let out = head([#("content-length", "999")], connection.Text("hello"))
+@external(erlang, "ewe_test_ffi", "date_age")
+fn date_age(date: String) -> Result(Int, Nil)
 
-  assert occurrences(out, "content-length:") == 1
-  assert string.contains(out, "content-length: 5")
-}
-
-pub fn date_is_the_current_time_test() {
+pub fn date_is_the_current_time_test() -> Nil {
+  let #(head, _remainder) = encode(200, [], connection.Text("hello"))
   let assert Ok(date) =
-    head([], connection.Text("hello"))
-    |> string.split("\r\n")
+    string.split(head, "\r\n")
     |> list.find_map(fn(line) {
       case line {
         "date: " <> value -> Ok(value)
@@ -60,21 +60,22 @@ pub fn date_is_the_current_time_test() {
     })
 
   let assert Ok(age) = date_age(date)
+
   assert age >= 0 && age <= 2
 }
 
-pub fn no_content_carries_no_framing_or_body_test() {
-  let #(out, remainder) = encode(204, [], connection.Text("hi"))
+pub fn no_content_carries_no_framing_or_body_test() -> Nil {
+  let #(head, remainder) = encode(204, [], connection.Text("hi"))
 
-  assert occurrences(out, "content-length:") == 0
-    as "content-length is forbidden on 204, and a client that reads one waits for a body that never comes"
+  assert !string.contains(head, "\r\ncontent-length:")
+    as "A 204 response must omit Content-Length."
   assert remainder == encoder.NoRemainder
 }
 
-pub fn not_modified_carries_no_body_test() {
-  let #(out, remainder) = encode(304, [], connection.Text("hi"))
+pub fn not_modified_carries_no_body_test() -> Nil {
+  let #(head, remainder) = encode(304, [], connection.Text("hi"))
 
-  assert occurrences(out, "content-length:") == 0
+  assert !string.contains(head, "\r\ncontent-length:")
   assert remainder == encoder.NoRemainder
 }
 
@@ -89,29 +90,47 @@ fn encode_status(status: Int) -> Result(Nil, encoder.EncodeError) {
   |> result.replace(Nil)
 }
 
-pub fn informational_status_refused_test() {
+pub fn informational_status_refused_test() -> Nil {
   assert encode_status(100) == Error(encoder.InvalidStatus(100))
-    as "a 1xx is interim, so the client would keep waiting for the real response"
+    as "An informational status cannot be used as a final response."
 }
 
-pub fn status_outside_valid_range_refused_test() {
+pub fn response_status_outside_the_valid_range_is_rejected_test() -> Nil {
   assert encode_status(42) == Error(encoder.InvalidStatus(42))
   assert encode_status(600) == Error(encoder.InvalidStatus(600))
 }
+
+// Stream framing
 
 fn frame(chunk: BitArray) -> BitArray {
   encoder.frame(bytes_tree.from_bit_array(chunk), http1.ChunkedStream)
   |> bytes_tree.to_bit_array
 }
 
-pub fn chunk_is_framed_with_its_size_test() {
+pub fn chunk_is_framed_with_its_size_test() -> Nil {
   assert frame(<<"hello world!">>) == <<"C\r\nhello world!\r\n">>
 }
 
-pub fn empty_chunk_is_not_framed_test() {
-  assert frame(<<>>) == <<>>
-    as "a zero-size chunk is the last-chunk marker and would end the body"
-}
+pub fn stream_framing_preserves_segmented_chunks_test() -> Nil {
+  let segmented =
+    bytes_tree.from_bit_array(<<"ab">>) |> bytes_tree.append(<<"cd">>)
+  list.each(
+    [
+      #(bytes_tree.new(), <<>>, <<>>),
+      #(bytes_tree.from_bit_array(<<"x">>), <<"x">>, <<"1\r\nx\r\n">>),
+      #(segmented, <<"abcd">>, <<"4\r\nabcd\r\n">>),
+    ],
+    fn(chunk) {
+      let #(tree, plain, chunked) = chunk
+      let close_delimited =
+        encoder.frame(tree, http1.CloseDelimitedStream)
+        |> bytes_tree.to_bit_array
+      let chunk_framed =
+        encoder.frame(tree, http1.ChunkedStream)
+        |> bytes_tree.to_bit_array
 
-@external(erlang, "ewe_test_ffi", "date_age")
-fn date_age(date: String) -> Result(Int, Nil)
+      assert close_delimited == plain
+      assert chunk_framed == chunked
+    },
+  )
+}

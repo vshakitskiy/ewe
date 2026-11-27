@@ -1,18 +1,22 @@
-import ewe/internal/http2/parser.{DecodedRequest}
+import ewe/internal/http2/parser
+import gleam/bit_array
 import gleam/http
-import gleam/http/request.{Request}
+import gleam/http/request
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 
 fn fields(fields: List(#(String, String))) -> List(#(BitArray, BitArray)) {
-  list.map(fields, fn(field) { #(<<field.0:utf8>>, <<field.1:utf8>>) })
+  use field <- list.map(fields)
+
+  let #(name, value) = field
+  #(bit_array.from_string(name), bit_array.from_string(value))
 }
 
 fn build(
-  list: List(#(String, String)),
+  request_fields: List(#(String, String)),
 ) -> Result(parser.DecodedRequest, parser.Malformed) {
-  parser.request(fields(list), http.Https, True)
+  parser.request(fields(request_fields), http.Https, True)
 }
 
 fn get(path: String) -> List(#(String, String)) {
@@ -24,10 +28,12 @@ fn get(path: String) -> List(#(String, String)) {
   ]
 }
 
-pub fn request_test() {
+// Request and target construction
+
+pub fn request_fields_build_a_request_with_path_and_query_test() -> Nil {
   assert build(list.append(get("/a/b?x=1"), [#("accept", "*/*")]))
-    == Ok(DecodedRequest(
-      request: Request(
+    == Ok(parser.DecodedRequest(
+      request: request.Request(
         method: http.Get,
         headers: [#("accept", "*/*")],
         body: Nil,
@@ -42,37 +48,79 @@ pub fn request_test() {
     ))
 }
 
-pub fn ipv6_authority_test() {
-  let assert Ok(DecodedRequest(request:, ..)) =
+pub fn path_must_be_origin_form_test() -> Nil {
+  assert build(get("relative")) == Error(parser.InvalidPath)
+  assert build(get("*")) == Error(parser.InvalidPath)
+}
+
+pub fn asterisk_path_for_options_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
+    build([
+      #(":method", "OPTIONS"),
+      #(":scheme", "https"),
+      #(":authority", "example.com"),
+      #(":path", "*"),
+    ])
+
+  assert request.path == "*"
+}
+
+pub fn unsupported_scheme_is_malformed_test() -> Nil {
+  assert build([
+      #(":method", "GET"),
+      #(":scheme", "ftp"),
+      #(":authority", "example.com"),
+      #(":path", "/"),
+    ])
+    == Error(parser.UnsupportedScheme)
+}
+
+pub fn method_that_is_not_a_token_is_malformed_test() -> Nil {
+  assert build([
+      #(":method", "GE T"),
+      #(":scheme", "https"),
+      #(":authority", "example.com"),
+      #(":path", "/"),
+    ])
+    == Error(parser.InvalidMethod)
+}
+
+// Authority and CONNECT
+
+pub fn ipv6_authority_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
     build([
       #(":method", "GET"),
       #(":scheme", "https"),
       #(":authority", "[2001:db8::1]:8443"),
       #(":path", "/"),
     ])
+
   assert request.host == "[2001:db8::1]"
   assert request.port == Some(8443)
 }
 
-pub fn host_field_without_authority_test() {
-  let assert Ok(DecodedRequest(request:, ..)) =
+pub fn host_field_without_authority_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
     build([
       #(":method", "GET"),
       #(":scheme", "https"),
       #(":path", "/"),
       #("host", "example.com"),
     ])
+
   assert request.host == "example.com"
 }
 
-pub fn host_and_authority_must_agree_test() {
-  assert build(list.append(get("/"), [#("host", "EXAMPLE.com:443")]))
-    |> result.is_ok
-  assert build(list.append(get("/"), [#("host", "example.com:80")]))
-    == Error(parser.InvalidAuthority)
+pub fn host_and_authority_must_agree_test() -> Nil {
+  let matching = list.append(get("/"), [#("host", "EXAMPLE.com:443")])
+  let conflicting = list.append(get("/"), [#("host", "example.com:80")])
+
+  assert result.is_ok(build(matching))
+  assert build(conflicting) == Error(parser.InvalidAuthority)
 }
 
-pub fn duplicate_host_is_malformed_test() {
+pub fn duplicate_host_is_malformed_test() -> Nil {
   assert build([
       #(":method", "GET"),
       #(":scheme", "https"),
@@ -83,12 +131,12 @@ pub fn duplicate_host_is_malformed_test() {
     == Error(parser.InvalidAuthority)
 }
 
-pub fn missing_authority_and_host_is_malformed_test() {
+pub fn missing_authority_and_host_is_malformed_test() -> Nil {
   assert build([#(":method", "GET"), #(":scheme", "https"), #(":path", "/")])
     == Error(parser.InvalidAuthority)
 }
 
-pub fn userinfo_is_malformed_test() {
+pub fn userinfo_is_malformed_test() -> Nil {
   assert build([
       #(":method", "GET"),
       #(":scheme", "https"),
@@ -98,7 +146,7 @@ pub fn userinfo_is_malformed_test() {
     == Error(parser.InvalidAuthority)
 }
 
-pub fn bad_port_is_malformed_test() {
+pub fn bad_port_is_malformed_test() -> Nil {
   assert build([
       #(":method", "GET"),
       #(":scheme", "https"),
@@ -108,58 +156,99 @@ pub fn bad_port_is_malformed_test() {
     == Error(parser.InvalidAuthority)
 }
 
-pub fn path_must_be_origin_form_test() {
-  assert build(get("relative")) == Error(parser.InvalidPath)
-  assert build(get("*")) == Error(parser.InvalidPath)
+pub fn connect_uses_authority_as_the_request_target_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
+    build([#(":method", "CONNECT"), #(":authority", "example.com:443")])
+
+  assert request.method == http.Connect
+  assert request.host == "example.com"
+  assert request.port == Some(443)
+  assert request.path == ""
 }
 
-pub fn asterisk_path_for_options_test() {
-  let assert Ok(DecodedRequest(request:, ..)) =
+pub fn connect_needs_a_port_test() -> Nil {
+  assert build([#(":method", "CONNECT"), #(":authority", "example.com")])
+    == Error(parser.InvalidAuthority)
+}
+
+pub fn connect_must_omit_scheme_and_path_test() -> Nil {
+  assert build([
+      #(":method", "CONNECT"),
+      #(":scheme", "https"),
+      #(":authority", "example.com:443"),
+    ])
+    == Error(parser.UnexpectedPseudoHeader)
+}
+
+pub fn connect_has_no_content_test() -> Nil {
+  assert build([
+      #(":method", "CONNECT"),
+      #(":authority", "example.com:443"),
+      #("content-length", "0"),
+    ])
+    == Error(parser.ContentOnConnect)
+}
+
+pub fn extended_connect_preserves_protocol_and_path_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, protocol:, ..)) =
     build([
-      #(":method", "OPTIONS"),
+      #(":method", "CONNECT"),
+      #(":protocol", "websocket"),
       #(":scheme", "https"),
       #(":authority", "example.com"),
-      #(":path", "*"),
+      #(":path", "/chat"),
     ])
-  assert request.path == "*"
+  assert protocol == Some("websocket")
+  assert request.path == "/chat"
 }
 
-pub fn unsupported_scheme_is_malformed_test() {
+pub fn extended_connect_needs_scheme_and_path_test() -> Nil {
   assert build([
-      #(":method", "GET"),
-      #(":scheme", "ftp"),
+      #(":method", "CONNECT"),
+      #(":protocol", "websocket"),
       #(":authority", "example.com"),
-      #(":path", "/"),
     ])
-    == Error(parser.UnsupportedScheme)
+    == Error(parser.MissingPseudoHeader)
 }
 
-pub fn method_that_is_not_a_token_is_malformed_test() {
-  assert build([
-      #(":method", "GE T"),
-      #(":scheme", "https"),
-      #(":authority", "example.com"),
-      #(":path", "/"),
-    ])
-    == Error(parser.InvalidMethod)
+pub fn protocol_needs_connect_test() -> Nil {
+  assert build([#(":protocol", "websocket"), ..get("/")])
+    == Error(parser.UnexpectedProtocol)
 }
 
-pub fn pseudo_header_after_regular_is_malformed_test() {
+pub fn protocol_needs_the_setting_test() -> Nil {
+  assert parser.request(
+      fields([
+        #(":method", "CONNECT"),
+        #(":protocol", "websocket"),
+        #(":scheme", "https"),
+        #(":authority", "example.com"),
+        #(":path", "/chat"),
+      ]),
+      http.Https,
+      False,
+    )
+    == Error(parser.UnexpectedProtocol)
+}
+
+// Pseudo-headers and regular fields
+
+pub fn pseudo_header_after_regular_is_malformed_test() -> Nil {
   assert build([#("accept", "*/*"), ..get("/")])
     == Error(parser.PseudoHeaderAfterRegular)
 }
 
-pub fn duplicate_pseudo_header_is_malformed_test() {
+pub fn duplicate_pseudo_header_is_malformed_test() -> Nil {
   assert build([#(":method", "GET"), ..get("/")])
     == Error(parser.DuplicatePseudoHeader)
 }
 
-pub fn unknown_pseudo_header_is_malformed_test() {
+pub fn unknown_pseudo_header_is_malformed_test() -> Nil {
   assert build([#(":status", "200"), ..get("/")])
     == Error(parser.UnknownPseudoHeader)
 }
 
-pub fn field_name_rules_test() {
+pub fn field_name_rules_test() -> Nil {
   assert build(list.append(get("/"), [#("Upper", "v")]))
     == Error(parser.InvalidFieldName)
   assert build(list.append(get("/"), [#("with space", "v")]))
@@ -172,7 +261,7 @@ pub fn field_name_rules_test() {
     == Error(parser.InvalidFieldName)
 }
 
-pub fn field_value_rules_test() {
+pub fn field_value_rules_test() -> Nil {
   assert build(list.append(get("/"), [#("x", "a\r\nb")]))
     == Error(parser.InvalidFieldValue)
   assert build(list.append(get("/"), [#("x", "a\u{0}b")]))
@@ -187,7 +276,7 @@ pub fn field_value_rules_test() {
     |> result.is_ok
 }
 
-pub fn invalid_utf8_value_is_malformed_test() {
+pub fn invalid_utf8_value_is_malformed_test() -> Nil {
   assert parser.request(
       list.append(fields(get("/")), [#(<<"x">>, <<0xff>>)]),
       http.Https,
@@ -196,7 +285,41 @@ pub fn invalid_utf8_value_is_malformed_test() {
     == Error(parser.InvalidFieldValue)
 }
 
-pub fn connection_specific_fields_are_malformed_test() {
+pub fn cookies_are_joined_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
+    build(
+      list.append(get("/"), [
+        #("cookie", "a=1"),
+        #("accept", "*/*"),
+        #("cookie", "b=2"),
+      ]),
+    )
+  assert request.headers == [#("accept", "*/*"), #("cookie", "a=1; b=2")]
+}
+
+pub fn repeated_fields_are_kept_in_order_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
+    build(list.append(get("/"), [#("x", "1"), #("y", "2"), #("x", "3")]))
+  assert request.headers == [#("x", "1"), #("y", "2"), #("x", "3")]
+}
+
+pub fn content_length_accepts_decimal_and_rejects_signs_and_duplicates_test() -> Nil {
+  let assert Ok(parser.DecodedRequest(content_length:, ..)) =
+    build(list.append(get("/"), [#("content-length", "42")]))
+  assert content_length == Some(42)
+  assert build(list.append(get("/"), [#("content-length", "-1")]))
+    == Error(parser.InvalidContentLength)
+  assert build(list.append(get("/"), [#("content-length", "+1")]))
+    == Error(parser.InvalidContentLength)
+  assert build(
+      list.append(get("/"), [#("content-length", "1"), #("content-length", "1")]),
+    )
+    == Error(parser.InvalidContentLength)
+}
+
+// Trailers
+
+pub fn connection_specific_fields_are_malformed_test() -> Nil {
   list.each(
     [
       "connection",
@@ -212,124 +335,18 @@ pub fn connection_specific_fields_are_malformed_test() {
   )
 }
 
-pub fn te_is_only_trailers_test() {
+pub fn te_accepts_trailers_and_rejects_other_values_test() -> Nil {
   assert build(list.append(get("/"), [#("te", "trailers")])) |> result.is_ok
   assert build(list.append(get("/"), [#("te", "gzip")]))
     == Error(parser.ConnectionSpecificField)
 }
 
-pub fn cookies_are_joined_test() {
-  let assert Ok(DecodedRequest(request:, ..)) =
-    build(
-      list.append(get("/"), [
-        #("cookie", "a=1"),
-        #("accept", "*/*"),
-        #("cookie", "b=2"),
-      ]),
-    )
-  assert request.headers == [#("accept", "*/*"), #("cookie", "a=1; b=2")]
-}
-
-pub fn repeated_fields_are_kept_in_order_test() {
-  let assert Ok(DecodedRequest(request:, ..)) =
-    build(list.append(get("/"), [#("x", "1"), #("y", "2"), #("x", "3")]))
-  assert request.headers == [#("x", "1"), #("y", "2"), #("x", "3")]
-}
-
-pub fn content_length_test() {
-  let assert Ok(DecodedRequest(content_length:, ..)) =
-    build(list.append(get("/"), [#("content-length", "42")]))
-  assert content_length == Some(42)
-  assert build(list.append(get("/"), [#("content-length", "-1")]))
-    == Error(parser.InvalidContentLength)
-  assert build(list.append(get("/"), [#("content-length", "+1")]))
-    == Error(parser.InvalidContentLength)
-  assert build(
-      list.append(get("/"), [#("content-length", "1"), #("content-length", "1")]),
-    )
-    == Error(parser.InvalidContentLength)
-}
-
-pub fn connect_test() {
-  let assert Ok(DecodedRequest(request:, ..)) =
-    build([#(":method", "CONNECT"), #(":authority", "example.com:443")])
-  assert request.method == http.Connect
-  assert request.host == "example.com"
-  assert request.port == Some(443)
-  assert request.path == ""
-}
-
-pub fn connect_needs_a_port_test() {
-  assert build([#(":method", "CONNECT"), #(":authority", "example.com")])
-    == Error(parser.InvalidAuthority)
-}
-
-pub fn connect_must_omit_scheme_and_path_test() {
-  assert build([
-      #(":method", "CONNECT"),
-      #(":scheme", "https"),
-      #(":authority", "example.com:443"),
-    ])
-    == Error(parser.UnexpectedPseudoHeader)
-}
-
-pub fn connect_has_no_content_test() {
-  assert build([
-      #(":method", "CONNECT"),
-      #(":authority", "example.com:443"),
-      #("content-length", "0"),
-    ])
-    == Error(parser.ContentOnConnect)
-}
-
-pub fn extended_connect_test() {
-  let assert Ok(DecodedRequest(request:, protocol:, ..)) =
-    build([
-      #(":method", "CONNECT"),
-      #(":protocol", "websocket"),
-      #(":scheme", "https"),
-      #(":authority", "example.com"),
-      #(":path", "/chat"),
-    ])
-  assert protocol == Some("websocket")
-  assert request.path == "/chat"
-}
-
-pub fn extended_connect_needs_scheme_and_path_test() {
-  assert build([
-      #(":method", "CONNECT"),
-      #(":protocol", "websocket"),
-      #(":authority", "example.com"),
-    ])
-    == Error(parser.MissingPseudoHeader)
-}
-
-pub fn protocol_needs_connect_test() {
-  assert build([#(":protocol", "websocket"), ..get("/")])
-    == Error(parser.UnexpectedProtocol)
-}
-
-pub fn protocol_needs_the_setting_test() {
-  assert parser.request(
-      fields([
-        #(":method", "CONNECT"),
-        #(":protocol", "websocket"),
-        #(":scheme", "https"),
-        #(":authority", "example.com"),
-        #(":path", "/chat"),
-      ]),
-      http.Https,
-      False,
-    )
-    == Error(parser.UnexpectedProtocol)
-}
-
-pub fn trailers_test() {
+pub fn regular_trailer_fields_are_returned_in_order_test() -> Nil {
   assert parser.trailers(fields([#("x-checksum", "abc")]))
     == Ok([#("x-checksum", "abc")])
 }
 
-pub fn trailers_with_pseudo_header_are_malformed_test() {
+pub fn trailers_with_pseudo_header_are_malformed_test() -> Nil {
   assert parser.trailers(fields([#(":path", "/")]))
     == Error(parser.UnknownPseudoHeader)
 }
