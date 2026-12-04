@@ -107,6 +107,7 @@ fn may_send_response_content(status: Int, method: http.Method) -> Bool {
   && status >= 200
   && status <= 599
   && status != 204
+  && status != 205
   && status != 304
 }
 

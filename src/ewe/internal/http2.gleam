@@ -1,5 +1,6 @@
 import alpacki
 import ewe/internal/connection
+import ewe/internal/field
 import ewe/internal/file
 import ewe/internal/http2/connection as http2
 import ewe/internal/http2/frame
@@ -1218,6 +1219,14 @@ fn respond(
       reset_stream(state, stream_id, frame.InternalError)
     }
     204 -> no_content(state, stream_id, stream, response, Omitted)
+    205 ->
+      no_content(
+        state,
+        stream_id,
+        stream,
+        response,
+        content_length(stream, status, Length(0)),
+      )
     304 -> no_content(state, stream_id, stream, response, Unknown)
     _status if stream.is_head_request ->
       no_content(state, stream_id, stream, response, head_length(response.body))
@@ -1723,8 +1732,8 @@ pub fn response_fields(
         -> Ok(fields)
         name, _length ->
           case
-            find_forbidden_response_byte(name),
-            find_forbidden_response_byte(header.1)
+            field.find_forbidden_response_byte(name),
+            field.find_forbidden_response_byte(header.1)
           {
             Error(Nil), Error(Nil) ->
               Ok([response_field(name, header.1), ..fields])
@@ -1787,9 +1796,6 @@ fn response_field(name: String, value: String) -> alpacki.HeaderField {
 
   alpacki.HeaderField(<<name:utf8>>, <<value:utf8>>, indexing)
 }
-
-@external(erlang, "ewe_ffi", "find_unsafe_header_byte")
-fn find_forbidden_response_byte(value: String) -> Result(Int, Nil)
 
 fn queue_field_block(
   state: State,

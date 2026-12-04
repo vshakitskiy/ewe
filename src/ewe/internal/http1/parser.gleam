@@ -1,3 +1,4 @@
+import ewe/internal/field
 import ewe/internal/http1/connection as http1
 import ewe/internal/target
 import gleam/bit_array
@@ -364,7 +365,7 @@ fn resolve_path(
       resolve_origin_path(target, method, option.None)
     <<scheme:bytes-size(http_scheme_size), "://", remaining:bits>>
     | <<scheme:bytes-size(https_scheme_size), "://", remaining:bits>> ->
-      case lowercase_ascii(scheme) {
+      case field.lowercase_ascii(scheme) {
         <<"http">> | <<"https">> -> {
           use #(authority, origin) <- try_step(split_authority(remaining))
           resolve_origin_path(origin, method, authority)
@@ -626,7 +627,7 @@ fn record_header_metadata(
       let transfer_encoding = case
         state.transfer_encoding,
         value
-        |> lowercase_ascii
+        |> field.lowercase_ascii
         |> split_comma_list
         |> list.filter(fn(token) { token != <<>> })
         |> list.reverse
@@ -638,7 +639,7 @@ fn record_header_metadata(
       StepDone(HeaderState(..state, transfer_encoding:))
     }
     "connection" -> {
-      let requested = value |> lowercase_ascii |> split_comma_list
+      let requested = value |> field.lowercase_ascii |> split_comma_list
       let connection = case
         list.contains(requested, <<"close">>),
         list.contains(requested, <<"keep-alive">>)
@@ -653,7 +654,7 @@ fn record_header_metadata(
       StepDone(HeaderState(..state, connection:, connection_upgrade:))
     }
     "upgrade" -> {
-      let lowered = value |> lowercase_ascii |> unsafe_to_string
+      let lowered = value |> field.lowercase_ascii |> unsafe_to_string
       StepDone(HeaderState(..state, upgrade: option.Some(lowered)))
     }
     "sec-websocket-key" ->
@@ -671,13 +672,13 @@ fn record_header_metadata(
         ),
       )
     "sec-websocket-extensions" -> {
-      let lowered = value |> lowercase_ascii |> unsafe_to_string
+      let lowered = value |> field.lowercase_ascii |> unsafe_to_string
       StepDone(HeaderState(..state, websocket_extensions: option.Some(lowered)))
     }
     "expect" -> {
       let expect_continue =
         state.expect_continue
-        || has_continue_expectation(lowercase_ascii(value))
+        || has_continue_expectation(field.lowercase_ascii(value))
       StepDone(HeaderState(..state, expect_continue:))
     }
     "host" ->
@@ -721,7 +722,7 @@ fn has_continue_expectation(value: BitArray) -> Bool {
   case value {
     <<" ", rest:bits>> | <<"\t", rest:bits>> -> has_continue_expectation(rest)
     <<"100-continue", rest:bits>> ->
-      case trim_ows(rest) {
+      case field.trim_ows(rest) {
         <<>> | <<",", _remaining:bits>> -> True
         remaining -> next_expectation(remaining, False)
       }
@@ -740,12 +741,8 @@ fn next_expectation(value: BitArray, quoted: Bool) -> Bool {
   }
 }
 
-pub fn split_comma_list(value: BitArray) -> List(BitArray) {
-  split_comma(value) |> list.map(trim_ows)
-}
-
-pub fn has_token(value: BitArray, token: BitArray) -> Bool {
-  value == token || list.contains(split_comma_list(value), token)
+fn split_comma_list(value: BitArray) -> List(BitArray) {
+  field.split_comma(value) |> list.map(field.trim_ows)
 }
 
 @external(erlang, "ewe_ffi", "find_space")
@@ -763,28 +760,28 @@ fn split_line(buffer: BitArray, max_len: Int) -> Line
 fn split_field(line: BitArray) -> Result(#(BitArray, BitArray), Nil) {
   case line {
     <<"Host:", value:bits>> | <<"host:", value:bits>> ->
-      Ok(#(<<"host">>, trim_ows(value)))
+      Ok(#(<<"host">>, field.trim_ows(value)))
     <<"Connection:", value:bits>> | <<"connection:", value:bits>> ->
-      Ok(#(<<"connection">>, trim_ows(value)))
+      Ok(#(<<"connection">>, field.trim_ows(value)))
     <<"User-Agent:", value:bits>> | <<"user-agent:", value:bits>> ->
-      Ok(#(<<"user-agent">>, trim_ows(value)))
+      Ok(#(<<"user-agent">>, field.trim_ows(value)))
     <<"Accept:", value:bits>> | <<"accept:", value:bits>> ->
-      Ok(#(<<"accept">>, trim_ows(value)))
+      Ok(#(<<"accept">>, field.trim_ows(value)))
     <<"Accept-Encoding:", value:bits>> | <<"accept-encoding:", value:bits>> ->
-      Ok(#(<<"accept-encoding">>, trim_ows(value)))
+      Ok(#(<<"accept-encoding">>, field.trim_ows(value)))
     <<"Accept-Language:", value:bits>> | <<"accept-language:", value:bits>> ->
-      Ok(#(<<"accept-language">>, trim_ows(value)))
+      Ok(#(<<"accept-language">>, field.trim_ows(value)))
     <<"Cache-Control:", value:bits>> | <<"cache-control:", value:bits>> ->
-      Ok(#(<<"cache-control">>, trim_ows(value)))
+      Ok(#(<<"cache-control">>, field.trim_ows(value)))
     <<"Referer:", value:bits>> | <<"referer:", value:bits>> ->
-      Ok(#(<<"referer">>, trim_ows(value)))
+      Ok(#(<<"referer">>, field.trim_ows(value)))
     <<"Cookie:", value:bits>> | <<"cookie:", value:bits>> ->
-      Ok(#(<<"cookie">>, trim_ows(value)))
+      Ok(#(<<"cookie">>, field.trim_ows(value)))
     <<"Transfer-Encoding:", value:bits>>
     | <<"transfer-encoding:", value:bits>> ->
-      Ok(#(<<"transfer-encoding">>, trim_ows(value)))
+      Ok(#(<<"transfer-encoding">>, field.trim_ows(value)))
     <<"Content-Length:", value:bits>> | <<"content-length:", value:bits>> ->
-      Ok(#(<<"content-length">>, trim_ows(value)))
+      Ok(#(<<"content-length">>, field.trim_ows(value)))
     _other -> scan_field_name(line, line, 0)
   }
 }
@@ -797,7 +794,7 @@ fn scan_field_name(
   case tail {
     <<":", value:bits>> if name_bytes > 0 -> {
       let assert Ok(name) = bit_array.slice(source_line, 0, name_bytes)
-      Ok(#(lowercase_ascii(name), trim_ows(value)))
+      Ok(#(field.lowercase_ascii(name), field.trim_ows(value)))
     }
     <<byte, next:bits>>
       if byte >= ascii_zero
@@ -828,18 +825,6 @@ fn scan_field_name(
 
 @external(erlang, "ewe_ffi", "is_request_field_value")
 fn is_request_field_value(value: BitArray) -> Bool
-
-@external(erlang, "ewe_ffi", "trim_whitespace")
-pub fn trim_ows(bits: BitArray) -> BitArray
-
-@external(erlang, "ewe_ffi", "find_unsafe_header_byte")
-pub fn find_forbidden_response_byte(value: String) -> Result(Int, Nil)
-
-@external(erlang, "ewe_ffi", "split_comma")
-fn split_comma(bits: BitArray) -> List(BitArray)
-
-@external(erlang, "ewe_ffi", "lowercase_ascii")
-pub fn lowercase_ascii(bits: BitArray) -> BitArray
 
 @external(erlang, "ewe_ffi", "identity")
 fn unsafe_to_string(bits: BitArray) -> String

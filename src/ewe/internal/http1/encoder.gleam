@@ -1,4 +1,5 @@
 import ewe/internal/connection
+import ewe/internal/field
 import ewe/internal/file
 import ewe/internal/http1/connection as http1
 import ewe/internal/http1/parser
@@ -413,7 +414,7 @@ fn encode_headers(
   let initial = EncodeState(bytes_tree.new(), http1.KeepAlive)
   use state, #(name, value) <- list.try_fold(headers, initial)
 
-  case name |> bit_array.from_string |> parser.lowercase_ascii, reserved {
+  case name |> bit_array.from_string |> field.lowercase_ascii, reserved {
     <<"date">>, _reserved -> Ok(state)
     <<"content-length">>, _reserved | <<"transfer-encoding">>, _reserved ->
       Ok(state)
@@ -421,10 +422,10 @@ fn encode_headers(
     <<"content-type">>, FramingAndSse | <<"cache-control">>, FramingAndSse ->
       Ok(state)
     <<"connection">>, _reserved ->
-      case parser.find_forbidden_response_byte(value) {
+      case field.find_forbidden_response_byte(value) {
         Error(Nil) -> {
-          let lowered = value |> bit_array.from_string |> parser.lowercase_ascii
-          let keep_alive = case parser.has_token(lowered, <<"close">>) {
+          let lowered = value |> bit_array.from_string |> field.lowercase_ascii
+          let keep_alive = case field.has_token(lowered, <<"close">>) {
             True -> http1.CloseAfterResponse
             False -> state.keep_alive
           }
@@ -442,8 +443,8 @@ fn append_header(
   value: String,
 ) -> Result(EncodeState, EncodeError) {
   case
-    parser.find_forbidden_response_byte(name),
-    parser.find_forbidden_response_byte(value)
+    field.find_forbidden_response_byte(name),
+    field.find_forbidden_response_byte(value)
   {
     Error(Nil), Error(Nil) -> {
       let tree =

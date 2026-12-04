@@ -911,6 +911,51 @@ pub fn streamed_no_content_response_sends_no_body_test() -> Nil {
   Nil
 }
 
+pub fn reset_content_response_ends_on_headers_test() -> Nil {
+  let handler = fn(_request) {
+    text(205, "never sent")
+    |> response.set_header("content-length", "99")
+  }
+
+  client.serve(handler)
+  |> client.handshake([])
+  |> client.get(1, "/")
+  |> expect_reset_content
+}
+
+pub fn reset_content_response_skips_streaming_callback_test() -> Nil {
+  let streamed = process.new_subject()
+  let handler = fn(_request) {
+    use writer <- ewe.stream_response(response.new(205))
+    process.send(streamed, Nil)
+    ewe.finish_chunk(writer, <<"never sent">>)
+  }
+
+  client.serve(handler)
+  |> client.handshake([])
+  |> client.get(1, "/")
+  |> expect_reset_content
+
+  assert process.receive(streamed, 0) == Error(Nil)
+}
+
+fn expect_reset_content(client: client.Client) -> Nil {
+  let #(received, client) = client.receive(client)
+  let assert frame.Headers(
+    stream_id: 1,
+    end_stream: True,
+    end_headers: True,
+    fragment:,
+    ..,
+  ) = received
+  let assert Ok(alpacki.DecodedHeaderBlock(headers: fields, remaining: <<>>, ..)) =
+    alpacki.decode_header_block(fragment, client.decoder)
+
+  assert list.key_find(fields, <<":status">>) == Ok(<<"205">>)
+  assert list.key_find(fields, <<"content-length">>) == Ok(<<"0">>)
+  assert client.is_quiet(client)
+}
+
 pub fn connect_reaches_the_handler_test() -> Nil {
   let handler = fn(request: request.Request(ewe.Connection)) {
     assert request.method == http.Connect
