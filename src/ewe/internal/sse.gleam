@@ -25,17 +25,17 @@ pub fn new() -> Event {
 
 pub fn encode(event: Event) -> bytes_tree.BytesTree {
   bytes_tree.new()
-  |> append_lines(": ", event.comment)
-  |> append_field("event: ", event.name)
-  |> append_field("id: ", event.id)
-  |> append_field("retry: ", option.map(event.retry, int.to_string))
-  |> append_lines("data: ", event.data)
+  |> append_repeated_lines(": ", event.comment)
+  |> append_single_line_field("event: ", event.name)
+  |> append_single_line_field("id: ", event.id)
+  |> append_single_line_field("retry: ", option.map(event.retry, int.to_string))
+  |> append_repeated_lines("data: ", event.data)
   |> bytes_tree.append(newline)
 }
 
 const newline = <<"\n">>
 
-fn append_field(
+fn append_single_line_field(
   tree: bytes_tree.BytesTree,
   prefix: String,
   value: option.Option(String),
@@ -44,12 +44,12 @@ fn append_field(
     option.None -> tree
     option.Some(value) ->
       bytes_tree.append_string(tree, prefix)
-      |> bytes_tree.append_string(strip_breaks(value))
+      |> bytes_tree.append_string(strip_line_breaks(value))
       |> bytes_tree.append(newline)
   }
 }
 
-fn append_lines(
+fn append_repeated_lines(
   tree: bytes_tree.BytesTree,
   prefix: String,
   value: option.Option(String),
@@ -57,7 +57,7 @@ fn append_lines(
   case value {
     option.None -> tree
     option.Some(value) -> {
-      use tree, line <- list.fold(split_breaks(value), tree)
+      use tree, line <- list.fold(split_line_breaks(value), tree)
       bytes_tree.append_string(tree, prefix)
       |> bytes_tree.append_string(line)
       |> bytes_tree.append(newline)
@@ -66,7 +66,7 @@ fn append_lines(
 }
 
 @external(erlang, "ewe_ffi", "split_breaks")
-fn split_breaks(value: String) -> List(String)
+fn split_line_breaks(value: String) -> List(String)
 
 @external(erlang, "ewe_ffi", "strip_breaks")
-fn strip_breaks(value: String) -> String
+fn strip_line_breaks(value: String) -> String

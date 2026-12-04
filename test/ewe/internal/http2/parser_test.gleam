@@ -16,7 +16,7 @@ fn fields(fields: List(#(String, String))) -> List(#(BitArray, BitArray)) {
 fn build(
   request_fields: List(#(String, String)),
 ) -> Result(parser.DecodedRequest, parser.Malformed) {
-  parser.request(fields(request_fields), http.Https, True)
+  parser.parse_request_fields(fields(request_fields), http.Https, True)
 }
 
 fn get(path: String) -> List(#(String, String)) {
@@ -186,7 +186,7 @@ pub fn connect_has_no_content_test() -> Nil {
       #(":authority", "example.com:443"),
       #("content-length", "0"),
     ])
-    == Error(parser.ContentOnConnect)
+    == Error(parser.ContentLengthOnConnect)
 }
 
 pub fn extended_connect_preserves_protocol_and_path_test() -> Nil {
@@ -217,7 +217,7 @@ pub fn protocol_needs_connect_test() -> Nil {
 }
 
 pub fn protocol_needs_the_setting_test() -> Nil {
-  assert parser.request(
+  assert parser.parse_request_fields(
       fields([
         #(":method", "CONNECT"),
         #(":protocol", "websocket"),
@@ -277,7 +277,7 @@ pub fn field_value_rules_test() -> Nil {
 }
 
 pub fn invalid_utf8_value_is_malformed_test() -> Nil {
-  assert parser.request(
+  assert parser.parse_request_fields(
       list.append(fields(get("/")), [#(<<"x">>, <<0xff>>)]),
       http.Https,
       True,
@@ -342,11 +342,11 @@ pub fn te_accepts_trailers_and_rejects_other_values_test() -> Nil {
 }
 
 pub fn regular_trailer_fields_are_returned_in_order_test() -> Nil {
-  assert parser.trailers(fields([#("x-checksum", "abc")]))
+  assert parser.parse_trailer_fields(fields([#("x-checksum", "abc")]))
     == Ok([#("x-checksum", "abc")])
 }
 
 pub fn trailers_with_pseudo_header_are_malformed_test() -> Nil {
-  assert parser.trailers(fields([#(":path", "/")]))
+  assert parser.parse_trailer_fields(fields([#(":path", "/")]))
     == Error(parser.UnknownPseudoHeader)
 }

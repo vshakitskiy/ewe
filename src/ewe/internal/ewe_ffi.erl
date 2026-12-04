@@ -136,21 +136,21 @@ init() ->
   {ok, Extensions} = re:compile(iolist_to_binary(Extension)),
   persistent_term:put({?MODULE, chunk_extensions}, Extensions),
 
-  pattern(lf, <<"\n">>),
-  pattern(colon, <<":">>),
-  pattern(space, <<" ">>),
-  pattern(question, <<"?">>),
-  pattern(comma, <<",">>),
-  pattern(close_bracket, <<"]">>),
-  pattern(authority_end, [<<"/">>, <<"?">>]),
-  pattern(at, <<"@">>),
-  pattern(unsafe_header, [<<"\r">>, <<"\n">>, <<0>>]),
-  pattern(break, [<<"\r\n">>, <<"\r">>, <<"\n">>]),
+  register_pattern(lf, <<"\n">>),
+  register_pattern(colon, <<":">>),
+  register_pattern(space, <<" ">>),
+  register_pattern(question, <<"?">>),
+  register_pattern(comma, <<",">>),
+  register_pattern(close_bracket, <<"]">>),
+  register_pattern(authority_end, [<<"/">>, <<"?">>]),
+  register_pattern(at, <<"@">>),
+  register_pattern(unsafe_header, [<<"\r">>, <<"\n">>, <<0>>]),
+  register_pattern(break, [<<"\r\n">>, <<"\r">>, <<"\n">>]),
 
   ok.
 
 %% Compiles and registers a binary search pattern.
-pattern(Key, Pattern) ->
+register_pattern(Key, Pattern) ->
   persistent_term:put({?MODULE, Key}, binary:compile_pattern(Pattern)).
 
 %% Retrieves a registered binary search pattern.
@@ -182,7 +182,7 @@ parent_pid() ->
   case erlang:process_info(self(), parent) of
     {parent, Pid} when is_pid(Pid) ->
       {ok, Pid};
-    _Other ->
+    _ParentInfo ->
       {error, nil}
   end.
 
@@ -448,7 +448,7 @@ is_ipv6_literal(Literal) ->
 
 %% Maximum number of bytes searched by scan_line_feed/3 before find_line_feed/2
 %% switches to binary:match/3.
--define(LINE_SCAN_LIMIT, 56).
+-define(LINE_SCAN_PREFIX_BYTES, 56).
 
 %% Extracts a CRLF terminated HTTP/1 line from the receive buffer. MaxLen
 %% limits the line content in bytes excluding CRLF.
@@ -490,14 +490,15 @@ split_line(Buffer, MaxLen) ->
 %% Searches for LF within the first Limit bytes of the buffer returning its byte
 %% offset or nomatch.
 %%
-%% Uses scan_line_feed/3 for up to LINE_SCAN_LIMIT bytes and binary:match/3 for 
-%% the remainder.
+%% Uses scan_line_feed/3 for up to LINE_SCAN_PREFIX_BYTES bytes and
+%% binary:match/3 for the remainder.
 find_line_feed(Buffer, Limit) ->
-  case scan_line_feed(Buffer, 0, min(Limit, ?LINE_SCAN_LIMIT)) of
-    nomatch when Limit > ?LINE_SCAN_LIMIT ->
+  case scan_line_feed(Buffer, 0, min(Limit, ?LINE_SCAN_PREFIX_BYTES)) of
+    nomatch when Limit > ?LINE_SCAN_PREFIX_BYTES ->
       case binary:match(Buffer,
                         pattern(lf),
-                        [{scope, {?LINE_SCAN_LIMIT, Limit - ?LINE_SCAN_LIMIT}}])
+                        [{scope, {?LINE_SCAN_PREFIX_BYTES,
+                                  Limit - ?LINE_SCAN_PREFIX_BYTES}}])
       of
         {Pos, _Length} ->
           Pos;
@@ -552,7 +553,7 @@ valid_chunk_extensions(Bin) ->
 -define(NON_ASCII, 16#80).
 
 %% Recognizes HTTP optional whitespace (space and horizontal tab).
--define(IS_WHITESPACE(Byte), ((Byte) =:= $\s orelse (Byte) =:= $\t)).
+-define(IS_HTTP_OWS_BYTE(Byte), ((Byte) =:= $\s orelse (Byte) =:= $\t)).
 
 %% Recognizes visible ASCII bytes other than the colon in HTTP/2 field names.
 -define(IS_NAME_BYTE(Byte), Byte > $\s andalso Byte < ?ASCII_DELETE andalso Byte =/= $:).
@@ -609,7 +610,7 @@ trim(Bin, Start, End) ->
 %% Finds the start of the trimmed range between Pos and End (exclusive).
 skip_leading_whitespace(Bin, Pos, End) when Pos < End ->
   case binary:at(Bin, Pos) of
-    Byte when ?IS_WHITESPACE(Byte) ->
+    Byte when ?IS_HTTP_OWS_BYTE(Byte) ->
       skip_leading_whitespace(Bin, Pos + 1, End);
     _Byte ->
       Pos
@@ -620,7 +621,7 @@ skip_leading_whitespace(_Bin, Pos, _End) ->
 %% Finds the exclusive end of the trimmed range between Start and End.
 skip_trailing_whitespace(Bin, Start, End) when End > Start ->
   case binary:at(Bin, End - 1) of
-    Byte when ?IS_WHITESPACE(Byte) ->
+    Byte when ?IS_HTTP_OWS_BYTE(Byte) ->
       skip_trailing_whitespace(Bin, Start, End - 1);
     _Byte ->
       End
@@ -675,16 +676,16 @@ request_value_bytes(_Invalid) ->
 is_field_name(<<>>) ->
   false;
 is_field_name(Name) ->
-  is_lowercase_name(Name).
+  is_http2_name_bytes(Name).
 
 %% Checks the byte range and lowercase requirements of a regular HTTP/2 field
 %% name.
-is_lowercase_name(<<Byte, Rest/binary>>)
+is_http2_name_bytes(<<Byte, Rest/binary>>)
   when ?IS_NAME_BYTE(Byte), Byte < $A orelse Byte > $Z ->
-  is_lowercase_name(Rest);
-is_lowercase_name(<<>>) ->
+  is_http2_name_bytes(Rest);
+is_http2_name_bytes(<<>>) ->
   true;
-is_lowercase_name(_Name) ->
+is_http2_name_bytes(_Name) ->
   false.
 
 %% Validates a decoded HTTP/2 field value. HTTP/2 prohibits surrounding spaces
@@ -700,7 +701,7 @@ is_field_value(Value) when byte_size(Value) =:= 0 ->
 is_field_value(Value) ->
   First = binary:first(Value),
   Last = binary:last(Value),
-  not ?IS_WHITESPACE(First) andalso not ?IS_WHITESPACE(Last) andalso is_valid_value(Value).
+  not ?IS_HTTP_OWS_BYTE(First) andalso not ?IS_HTTP_OWS_BYTE(Last) andalso is_valid_value(Value).
 
 %% Validates an HTTP/2 field value checking the complete value as UTF-8 when
 %% value_bytes/2 reports unicode.

@@ -6,32 +6,33 @@ import gleam/option
 import websocks
 
 pub type Message(user_message) {
-  TextFrame(text: String)
-  BinaryFrame(data: BitArray)
+  TextMessage(text: String)
+  BinaryMessage(data: BitArray)
   UserMessage(message: user_message)
 }
 
-pub type Transport(raw, user_message) {
-  Transport(
+pub type SessionTransport(transport_event, user_message) {
+  SessionTransport(
     handle: fn(websocks.Context) -> connection.WebsocketConnection,
-    selector: fn(process.Selector(user_message)) -> process.Selector(raw),
-    receive: fn(process.Selector(raw)) -> Event(user_message),
+    selector: fn(process.Selector(user_message)) ->
+      process.Selector(transport_event),
+    receive: fn(process.Selector(transport_event)) -> Event(user_message),
     send: fn(BitArray) -> Result(Nil, String),
-    close: fn(BitArray) -> Result(Nil, String),
+    finish: fn(BitArray) -> Result(Nil, String),
   )
 }
 
 pub type Event(user_message) {
-  Data(bytes: BitArray, last: Bool)
+  Data(bytes: BitArray, end_of_input: Bool)
   User(message: user_message)
   Shutdown
   Gone
   Failed(reason: String)
 }
 
-type Session(raw, user_state, user_message) {
+type Session(transport_event, user_state, user_message) {
   Session(
-    transport: Transport(raw, user_message),
+    transport: SessionTransport(transport_event, user_message),
     handler: fn(
       connection.WebsocketConnection,
       user_state,
@@ -39,13 +40,13 @@ type Session(raw, user_state, user_message) {
     ) -> connection.Next(user_state, user_message),
     on_close: fn(user_state) -> Nil,
     context: websocks.Context,
-    selector: process.Selector(raw),
+    selector: process.Selector(transport_event),
     state: user_state,
   )
 }
 
 pub fn run(
-  transport: Transport(raw, user_message),
+  transport: SessionTransport(transport_event, user_message),
   context: websocks.Context,
   on_init: fn(connection.WebsocketConnection, process.Selector(user_message)) ->
     #(user_state, process.Selector(user_message)),
@@ -67,11 +68,13 @@ pub fn run(
   |> loop
 }
 
-fn loop(session: Session(raw, user_state, user_message)) -> connection.Outcome {
+fn loop(
+  session: Session(transport_event, user_state, user_message),
+) -> connection.Outcome {
   case session.transport.receive(session.selector) {
-    Data(bytes:, last:) ->
+    Data(bytes:, end_of_input:) ->
       Session(..session, context: websocks.push_data(session.context, bytes))
-      |> drain(last)
+      |> drain(end_of_input)
     User(message) -> {
       use session <- deliver(session, UserMessage(message))
       loop(session)
@@ -81,21 +84,22 @@ fn loop(session: Session(raw, user_state, user_message)) -> connection.Outcome {
         session,
         websocks.CloseReason(websocks.GoingAway, "server shutting down"),
       )
-    Gone -> ended(session, connection.Stopped)
-    Failed(reason) -> ended(session, connection.StoppedAbnormal(reason))
+    Gone -> cleanup_session(session, connection.Stopped)
+    Failed(reason) ->
+      cleanup_session(session, connection.StoppedAbnormal(reason))
   }
 }
 
 fn drain(
-  session: Session(raw, user_state, user_message),
-  last: Bool,
+  session: Session(transport_event, user_state, user_message),
+  end_of_input: Bool,
 ) -> connection.Outcome {
   case websocks.next_frame(session.context) {
     Error(violation) -> close(session, close_reason(violation))
     Ok(websocks.MoreData(context:)) -> {
       let session = Session(..session, context:)
 
-      case last {
+      case end_of_input {
         True -> finish(session)
         False -> loop(session)
       }
@@ -111,19 +115,23 @@ fn drain(
               masking: option.None,
             ))
           {
-            Ok(Nil) -> drain(session, last)
-            Error(reason) -> ended(session, connection.StoppedAbnormal(reason))
+            Ok(Nil) -> drain(session, end_of_input)
+            Error(reason) ->
+              cleanup_session(session, connection.StoppedAbnormal(reason))
           }
         websocks.Control(websocks.Pong(_payload))
-        | websocks.Continuation(_payload) -> drain(session, last)
+        | websocks.Continuation(_payload) -> drain(session, end_of_input)
         websocks.Control(websocks.Close(reason)) -> close(session, reason)
         websocks.Text(payload) -> {
-          use session <- deliver(session, TextFrame(unsafe_to_string(payload)))
-          drain(session, last)
+          use session <- deliver(
+            session,
+            TextMessage(unsafe_to_string(payload)),
+          )
+          drain(session, end_of_input)
         }
         websocks.Binary(payload) -> {
-          use session <- deliver(session, BinaryFrame(payload))
-          drain(session, last)
+          use session <- deliver(session, BinaryMessage(payload))
+          drain(session, end_of_input)
         }
       }
     }
@@ -131,20 +139,21 @@ fn drain(
 }
 
 fn deliver(
-  session: Session(raw, user_state, user_message),
+  session: Session(transport_event, user_state, user_message),
   message: Message(user_message),
-  next: fn(Session(raw, user_state, user_message)) -> connection.Outcome,
+  next: fn(Session(transport_event, user_state, user_message)) ->
+    connection.Outcome,
 ) -> connection.Outcome {
   let handle = session.transport.handle(session.context)
 
   case
-    rescue.next("websocket handler", fn() {
+    rescue.run_message_handler("websocket handler", fn() {
       session.handler(handle, session.state, message)
     })
   {
     connection.Stop -> finish(session)
     connection.StopAbnormal(reason) ->
-      ended(session, connection.StoppedAbnormal(reason))
+      cleanup_session(session, connection.StoppedAbnormal(reason))
     connection.Continue(user_state: state, selector:) -> {
       let selector =
         option.map(selector, session.transport.selector)
@@ -156,27 +165,28 @@ fn deliver(
 }
 
 fn close(
-  session: Session(raw, user_state, user_message),
+  session: Session(transport_event, user_state, user_message),
   reason: websocks.CloseReason,
 ) -> connection.Outcome {
-  case session.transport.close(close_frame(reason)) {
-    Ok(Nil) -> ended(session, connection.Stopped)
-    Error(reason) -> ended(session, connection.StoppedAbnormal(reason))
+  case session.transport.finish(close_frame(reason)) {
+    Ok(Nil) -> cleanup_session(session, connection.Stopped)
+    Error(reason) ->
+      cleanup_session(session, connection.StoppedAbnormal(reason))
   }
 }
 
 fn finish(
-  session: Session(raw, user_state, user_message),
+  session: Session(transport_event, user_state, user_message),
 ) -> connection.Outcome {
-  let _sent = session.transport.close(<<>>)
-  ended(session, connection.Stopped)
+  let _sent = session.transport.finish(<<>>)
+  cleanup_session(session, connection.Stopped)
 }
 
-fn ended(
-  session: Session(raw, user_state, user_message),
+fn cleanup_session(
+  session: Session(transport_event, user_state, user_message),
   outcome: connection.Outcome,
 ) -> connection.Outcome {
-  rescue.logged("websocket close handler", fn() {
+  rescue.run_and_log("websocket close handler", fn() {
     session.on_close(session.state)
   })
 

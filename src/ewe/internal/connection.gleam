@@ -9,8 +9,8 @@ import gleam/string
 import websocks
 
 pub type Connection {
-  Http1(http1.Connection)
-  Http2(http2.Connection)
+  Http1(http1.RequestBodyReader)
+  Http2(http2.RequestStream)
 }
 
 pub type Handler {
@@ -31,22 +31,22 @@ pub type Body {
 }
 
 pub type Sse {
-  SseMetadata(handler: fn(SseConnection) -> Outcome)
+  SseHandler(handler: fn(SseConnection) -> Outcome)
 }
 
 pub type Websocket {
-  WebsocketMetadata(
+  WebsocketSession(
     context: websocks.Context,
     handler: fn(WebsocketConnection) -> Outcome,
   )
 }
 
 pub type Streaming {
-  StreamingMetadata(handler: fn(ResponseWriter) -> Nil)
+  StreamHandler(handler: fn(ResponseWriter) -> Nil)
 }
 
 pub type File {
-  OpenFile(handle: FileDescriptor, offset: Int, length: Int)
+  OpenFile(descriptor: FileDescriptor, offset: Int, length: Int)
   PendingFile(path: String, offset: Int, length: Int)
 }
 
@@ -59,12 +59,12 @@ pub type ResponseWriter {
 
 pub type SseConnection {
   Http1Sse(http1.SseConnection)
-  Http2Sse(http2.SseConnection)
+  Http2Sse(http2.SseStream)
 }
 
 pub type WebsocketConnection {
   Http1Websocket(http1.WebsocketConnection)
-  Http2Websocket(http2.WebsocketConnection)
+  Http2Websocket(http2.WebsocketStream)
 }
 
 pub type Outcome {
@@ -81,11 +81,11 @@ pub type Next(user_state, user_message) {
   StopAbnormal(reason: String)
 }
 
-pub type Message {
+pub type ConnectionMessage {
   IdleTimeout
   Http2HandshakeTimeout
   Http2IdleTimeout
-  Http2Command(http2.Command)
+  Http2Command(http2.StreamCommand)
   Http2Respond(stream_id: Int, response: response.Response(Body))
   Http2Exit(process.ExitMessage)
   Http2DrainTimeout
@@ -95,8 +95,8 @@ pub type Message {
 
 pub type Exit {
   ParentExited
-  LinkExitedNormally
-  LinkFailed(reason: String)
+  LinkedProcessExitedNormally
+  LinkedProcessFailed(reason: String)
 }
 
 pub fn select_exits(
@@ -116,10 +116,10 @@ fn classify_exit(
 ) -> Exit {
   case parent == Ok(exit.pid), exit.reason {
     True, _reason -> ParentExited
-    False, process.Normal -> LinkExitedNormally
-    False, process.Killed -> LinkFailed("a linked process was killed")
+    False, process.Normal -> LinkedProcessExitedNormally
+    False, process.Killed -> LinkedProcessFailed("a linked process was killed")
     False, process.Abnormal(reason) ->
-      LinkFailed("a linked process exited: " <> string.inspect(reason))
+      LinkedProcessFailed("a linked process exited: " <> string.inspect(reason))
   }
 }
 
@@ -134,10 +134,10 @@ pub fn append_buffer(buffer: BitArray, data: BitArray) -> BitArray {
 }
 
 pub fn start_idle_timer(
-  self: process.Subject(Message),
-  timeout: Int,
+  timeout_to: process.Subject(ConnectionMessage),
+  timeout_ms: Int,
 ) -> process.Timer {
-  process.send_after(self, timeout, IdleTimeout)
+  process.send_after(timeout_to, timeout_ms, IdleTimeout)
 }
 
 @external(erlang, "ewe_ffi", "monotonic_ms")

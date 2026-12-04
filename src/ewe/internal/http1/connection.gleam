@@ -6,49 +6,49 @@ import websocks
 
 pub type Options {
   Options(
-    max_request_line: Int,
-    max_header_line: Int,
+    max_request_line_bytes: Int,
+    max_header_line_bytes: Int,
     max_headers: Int,
-    max_chunk_size_line: Int,
-    idle_timeout: Int,
-    body_read_timeout: Int,
-    auto_drain_limit: Int,
+    max_chunk_size_line_bytes: Int,
+    idle_timeout_ms: Int,
+    body_read_timeout_ms: Int,
+    auto_drain_limit_bytes: Int,
     auto_drain_chunk_bytes: Int,
   )
 }
 
 pub fn default_options() -> Options {
   Options(
-    max_request_line: 8192,
-    max_header_line: 8192,
+    max_request_line_bytes: 8192,
+    max_header_line_bytes: 8192,
     max_headers: 100,
-    max_chunk_size_line: 128,
-    idle_timeout: 10_000,
-    body_read_timeout: 10_000,
-    auto_drain_limit: 1_048_576,
+    max_chunk_size_line_bytes: 128,
+    idle_timeout_ms: 10_000,
+    body_read_timeout_ms: 10_000,
+    auto_drain_limit_bytes: 1_048_576,
     auto_drain_chunk_bytes: 65_536,
   )
 }
 
-pub type Connection {
-  Connection(
+pub type RequestBodyReader {
+  RequestBodyReader(
     transport: socket.Transport,
     socket: socket.Socket,
     peer: tup.Endpoint,
-    self: process.Subject(Signal),
-    buffer: BitArray,
-    framing: Framing,
-    read: Int,
-    chunk_remaining: Int,
+    request_signals: process.Subject(RequestSignal),
+    unread_buffer: BitArray,
+    framing: RequestBodyFraming,
+    bytes_read: Int,
+    chunk_bytes_remaining: Int,
     options: Options,
     upgrade: option.Option(Upgrade),
     expect_continue: Bool,
   )
 }
 
-pub const active_count = 100
+pub const session_active_count = 100
 
-pub type Framing {
+pub type RequestBodyFraming {
   Fixed(length: Int)
   Chunked
   NoBody
@@ -63,26 +63,30 @@ pub type Upgrade {
   OtherUpgrade(name: String)
 }
 
-pub type Signal {
+pub type RequestSignal {
   BodySignal(BodySignal)
   StreamSignal(StreamSignal)
 }
 
 pub type BodySignal {
-  BodyDrained(leftover: BitArray)
+  BodyDrained(next_request_bytes: BitArray)
   BodyAbandoned
-  BodyProgress(buffer: BitArray, read: Int, chunk_remaining: Int)
+  BodyProgress(
+    unread_buffer: BitArray,
+    bytes_read: Int,
+    chunk_bytes_remaining: Int,
+  )
 }
 
 pub type StreamSignal {
-  StreamFinished(keep_alive: KeepAlive)
+  ResponseStreamFinished(keep_alive: KeepAlive)
 }
 
 pub type ResponseWriter {
   ResponseWriter(
     transport: socket.Transport,
     socket: socket.Socket,
-    self: process.Subject(Signal),
+    request_signals: process.Subject(RequestSignal),
     framing: StreamFraming,
     keep_alive: KeepAlive,
   )
@@ -109,7 +113,7 @@ pub type SseConnection {
   SseConnection(
     transport: socket.Transport,
     socket: socket.Socket,
-    self: process.Subject(Signal),
+    request_signals: process.Subject(RequestSignal),
     framing: StreamFraming,
   )
 }

@@ -151,13 +151,13 @@
 
 import ewe/internal/connection
 import ewe/internal/file
-import ewe/internal/handler as handler_
+import ewe/internal/handler
 import ewe/internal/http1
 import ewe/internal/http1/connection as http1_connection
 import ewe/internal/http1/encoder
 import ewe/internal/http1/sse as http1_sse
 import ewe/internal/http1/websocket as http1_websocket
-import ewe/internal/http2/connection as http2
+import ewe/internal/http2/connection as http2_connection
 import ewe/internal/http2/sse as http2_sse
 import ewe/internal/http2/websocket as http2_websocket
 import ewe/internal/http2/worker as http2_worker
@@ -402,13 +402,13 @@ pub type Http1Options {
 /// Get the default HTTP/1 limits and timeouts.
 pub fn default_http1_options() -> Http1Options {
   let http1_connection.Options(
-    max_request_line:,
-    max_header_line:,
+    max_request_line_bytes: max_request_line,
+    max_header_line_bytes: max_header_line,
     max_headers:,
-    max_chunk_size_line:,
-    idle_timeout:,
-    body_read_timeout:,
-    auto_drain_limit:,
+    max_chunk_size_line_bytes: max_chunk_size_line,
+    idle_timeout_ms: idle_timeout,
+    body_read_timeout_ms: body_read_timeout,
+    auto_drain_limit_bytes: auto_drain_limit,
     auto_drain_chunk_bytes:,
   ) = http1_connection.default_options()
 
@@ -485,16 +485,16 @@ fn to_internal_http1_options(
   let defaults = http1_connection.default_options()
 
   http1_connection.Options(
-    max_request_line: at_least(
+    max_request_line_bytes: at_least(
       options.max_request_line,
       1,
-      defaults.max_request_line,
+      defaults.max_request_line_bytes,
       "max_request_line",
     ),
-    max_header_line: at_least(
+    max_header_line_bytes: at_least(
       options.max_header_line,
       1,
-      defaults.max_header_line,
+      defaults.max_header_line_bytes,
       "max_header_line",
     ),
     max_headers: at_least(
@@ -503,28 +503,28 @@ fn to_internal_http1_options(
       defaults.max_headers,
       "max_headers",
     ),
-    max_chunk_size_line: at_least(
+    max_chunk_size_line_bytes: at_least(
       options.max_chunk_size_line,
       1,
-      defaults.max_chunk_size_line,
+      defaults.max_chunk_size_line_bytes,
       "max_chunk_size_line",
     ),
-    idle_timeout: at_least(
+    idle_timeout_ms: at_least(
       options.idle_timeout,
       1,
-      defaults.idle_timeout,
+      defaults.idle_timeout_ms,
       "idle_timeout",
     ),
-    body_read_timeout: at_least(
+    body_read_timeout_ms: at_least(
       options.body_read_timeout,
       1,
-      defaults.body_read_timeout,
+      defaults.body_read_timeout_ms,
       "body_read_timeout",
     ),
-    auto_drain_limit: at_least(
+    auto_drain_limit_bytes: at_least(
       options.auto_drain_limit,
       0,
-      defaults.auto_drain_limit,
+      defaults.auto_drain_limit_bytes,
       "auto_drain_limit",
     ),
     auto_drain_chunk_bytes: at_least(
@@ -603,7 +603,7 @@ pub type Http2Options {
 
 /// Get the default HTTP/2 limits and timeouts.
 pub fn default_http2_options() -> Http2Options {
-  let http2.Options(
+  let http2_connection.Options(
     max_concurrent_streams:,
     initial_window_size:,
     max_frame_size:,
@@ -619,10 +619,10 @@ pub fn default_http2_options() -> Http2Options {
     recv_window_low_water_mark:,
     recv_window_high_water_mark:,
     file_read_threshold:,
-    body_read_timeout:,
+    body_read_timeout_ms: body_read_timeout,
     websocket:,
-    send_buffer_limit:,
-  ) = http2.default_options()
+    write_ack_threshold_bytes: send_buffer_limit,
+  ) = http2_connection.default_options()
 
   Http2Options(
     max_concurrent_streams:,
@@ -648,8 +648,8 @@ pub fn default_http2_options() -> Http2Options {
 fn to_internal_http2_options(
   options: Http2Options,
   shutdown_timeout: Int,
-) -> http2.Options {
-  let defaults = http2.default_options()
+) -> http2_connection.Options {
+  let defaults = http2_connection.default_options()
 
   let #(recv_window_low_water_mark, recv_window_high_water_mark) = case
     options.recv_window_low_water_mark,
@@ -672,7 +672,7 @@ fn to_internal_http2_options(
     }
   }
 
-  http2.Options(
+  http2_connection.Options(
     max_concurrent_streams: optional_at_least(
       options.max_concurrent_streams,
       1,
@@ -745,10 +745,10 @@ fn to_internal_http2_options(
     recv_window_low_water_mark:,
     recv_window_high_water_mark:,
     websocket: options.websocket,
-    send_buffer_limit: at_least(
+    write_ack_threshold_bytes: at_least(
       options.send_buffer_limit,
       1,
-      defaults.send_buffer_limit,
+      defaults.write_ack_threshold_bytes,
       "send_buffer_limit",
     ),
     file_read_threshold: at_least(
@@ -757,10 +757,10 @@ fn to_internal_http2_options(
       defaults.file_read_threshold,
       "file_read_threshold",
     ),
-    body_read_timeout: at_least(
+    body_read_timeout_ms: at_least(
       options.body_read_timeout,
       1,
-      defaults.body_read_timeout,
+      defaults.body_read_timeout_ms,
       "body_read_timeout",
     ),
   )
@@ -1034,9 +1034,9 @@ pub fn with_http2(builder: Builder, options: Http2Options) -> Builder {
 /// This requires the TLS enabled.
 pub fn with_client_verification(
   builder: Builder,
-  ca_cert: ClientVerification,
+  verification: ClientVerification,
 ) -> Builder {
-  Builder(..builder, client_verification: option.Some(ca_cert))
+  Builder(..builder, client_verification: option.Some(verification))
 }
 
 fn to_internal_crash_response(
@@ -1088,7 +1088,7 @@ fn to_internal_body(body: Body) -> connection.Body {
 pub fn start(
   builder: Builder,
 ) -> Result(actor.Started(SocketAddress), actor.StartError) {
-  let handler =
+  let application_handler =
     connection.Handler(
       respond: fn(request) {
         let response = builder.handler(request)
@@ -1105,15 +1105,15 @@ pub fn start(
       "shutdown_timeout",
     )
 
-  let pool =
+  let server_builder =
     tup.new(
-      on_init: handler_.on_init(
-        handler,
+      on_init: handler.on_init(
+        application_handler,
         to_internal_http1_options(builder.http1),
         to_internal_http2_options(builder.http2, shutdown_timeout),
       ),
-      handler: handler_.loop,
-      on_close: handler_.on_close,
+      handler: handler.handle_message,
+      on_close: handler.on_close,
     )
     |> tup.shutdown_timeout(shutdown_timeout)
     |> tup.buffer_size(at_least(
@@ -1123,31 +1123,32 @@ pub fn start(
       "buffer_size",
     ))
 
-  let pool = case builder.name {
-    option.Some(name) -> tup.named(pool, name)
-    option.None -> pool
+  let server_builder = case builder.name {
+    option.Some(name) -> tup.named(server_builder, name)
+    option.None -> server_builder
   }
 
-  let pool = case builder.tls {
+  let server_builder = case builder.tls {
     option.Some(tls) ->
       to_internal_tls(tls, builder.client_verification)
-      |> tup.with_tls(pool, _)
-    option.None -> pool
+      |> tup.with_tls(server_builder, _)
+    option.None -> server_builder
   }
 
-  let pool = case builder.bind_target {
+  let server_builder = case builder.bind_target {
     TcpBind(interface:, port:, ipv6:) -> {
-      let pool = tup.listening(pool, on: tup.Tcp(interface:, port:))
+      let server_builder =
+        tup.listening(server_builder, on: tup.Tcp(interface:, port:))
 
       case ipv6 {
-        True -> tup.force_ipv6(pool)
-        False -> pool
+        True -> tup.force_ipv6(server_builder)
+        False -> server_builder
       }
     }
-    UnixBind(path:) -> tup.listening(pool, on: tup.Unix(path:))
+    UnixBind(path:) -> tup.listening(server_builder, on: tup.Unix(path:))
   }
 
-  use started <- result.map(over: tup.start(pool))
+  use started <- result.map(over: tup.start(server_builder))
   let actor.Started(pid:, data: endpoint) = started
   let address = from_internal_endpoint(endpoint)
 
@@ -1223,7 +1224,7 @@ pub fn file(
   offset offset: option.Option(Int),
   limit limit: option.Option(Int),
 ) -> Result(Body, FileError) {
-  case file.resolve(connection, path, offset, limit) {
+  case file.prepare(connection, path, offset, limit) {
     Ok(file) -> Ok(File(file))
     Error(error) -> Error(from_internal_file_error(error))
   }
@@ -1269,7 +1270,7 @@ pub fn read_body(
       http1.read_body(connection, limit)
       |> result.map_error(from_internal_http1_body_error)
     connection.Http2(connection) ->
-      http2.read_body(connection, limit)
+      http2_connection.read_body(connection, limit)
       |> result.map_error(from_internal_http2_body_error)
   }
 
@@ -1288,10 +1289,12 @@ fn with_trailers(
   }
 }
 
-fn from_internal_http2_body_error(error: http2.BodyError) -> BodyError {
+fn from_internal_http2_body_error(
+  error: http2_connection.BodyError,
+) -> BodyError {
   case error {
-    http2.BodyTooLarge -> BodyTooLarge
-    http2.InvalidBody -> InvalidBody
+    http2_connection.BodyTooLarge -> BodyTooLarge
+    http2_connection.InvalidBody -> InvalidBody
   }
 }
 
@@ -1340,10 +1343,12 @@ pub fn read_body_chunk(
         Error(error) -> Error(from_internal_http1_body_error(error))
       }
     connection.Http2(connection) ->
-      case http2.read_body_chunk(connection, max_chunk_bytes:, limit:) {
-        Ok(http2.Chunk(data, connection)) ->
+      case
+        http2_connection.read_body_chunk(connection, max_chunk_bytes:, limit:)
+      {
+        Ok(http2_connection.Chunk(data, connection)) ->
           Ok(chunk_read(req, data, connection.Http2(connection)))
-        Ok(http2.Done(trailers)) -> Ok(done_read(req, trailers))
+        Ok(http2_connection.Done(trailers)) -> Ok(done_read(req, trailers))
         Error(error) -> Error(from_internal_http2_body_error(error))
       }
   }
@@ -1450,11 +1455,12 @@ pub fn socket_reason_to_string(reason: SocketReason) -> String {
   }
 }
 
-fn from_interrupted(interrupted: http2.Interrupted) -> SendError {
+fn from_interrupted(interrupted: http2_connection.Interrupted) -> SendError {
   case interrupted {
-    http2.StreamReset -> StreamReset
-    http2.ConnectionClosed | http2.TimedOut | http2.StreamEnded ->
-      ConnectionClosed
+    http2_connection.StreamReset -> StreamReset
+    http2_connection.ConnectionClosed
+    | http2_connection.TimedOut
+    | http2_connection.StreamEnded -> ConnectionClosed
   }
 }
 
@@ -1518,11 +1524,11 @@ pub fn stream_response(
   handler: fn(ResponseWriter) -> Result(Nil, SendError),
 ) -> response.Response(Body) {
   let stream = fn(writer) {
-    let _sent = handler(writer)
+    let _callback_result = handler(writer)
     Nil
   }
 
-  response.set_body(response, Streaming(connection.StreamingMetadata(stream)))
+  response.set_body(response, Streaming(connection.StreamHandler(stream)))
 }
 
 /// Send one chunk of a streamed response body. The writer is handed back so
@@ -1737,7 +1743,7 @@ pub fn sse(
     }
   }
 
-  response.set_body(response, Sse(connection.SseMetadata(stream)))
+  response.set_body(response, Sse(connection.SseHandler(stream)))
 }
 
 /// A handle for sending frames on an open WebSocket.
@@ -1760,8 +1766,8 @@ fn from_internal_websocket_message(
   message: websocket.Message(user_message),
 ) -> WebsocketMessage(user_message) {
   case message {
-    websocket.TextFrame(text) -> TextFrame(text)
-    websocket.BinaryFrame(data) -> BinaryFrame(data)
+    websocket.TextMessage(text) -> TextFrame(text)
+    websocket.BinaryMessage(data) -> BinaryFrame(data)
     websocket.UserMessage(message) -> UserMessage(message)
   }
 }
@@ -1839,9 +1845,10 @@ pub fn send_text_frame(
 ) -> Result(Nil, SendError) {
   case conn {
     connection.Http1Websocket(conn) ->
-      http1_websocket.send_text(conn, text) |> result.map_error(to_send_error)
+      http1_websocket.send_text_frame(conn, text)
+      |> result.map_error(to_send_error)
     connection.Http2Websocket(conn) ->
-      http2_websocket.send_text(conn, text)
+      http2_websocket.send_text_frame(conn, text)
       |> result.map_error(from_interrupted)
   }
 }
@@ -1853,9 +1860,10 @@ pub fn send_binary_frame(
 ) -> Result(Nil, SendError) {
   case conn {
     connection.Http1Websocket(conn) ->
-      http1_websocket.send_binary(conn, data) |> result.map_error(to_send_error)
+      http1_websocket.send_binary_frame(conn, data)
+      |> result.map_error(to_send_error)
     connection.Http2Websocket(conn) ->
-      http2_websocket.send_binary(conn, data)
+      http2_websocket.send_binary_frame(conn, data)
       |> result.map_error(from_interrupted)
   }
 }
@@ -1877,12 +1885,12 @@ pub fn send_close_frame(
   case conn {
     connection.Http1Websocket(conn) -> {
       let _sent =
-        http1_websocket.send_close(conn, to_internal_close_reason(reason))
+        http1_websocket.send_close_frame(conn, to_internal_close_reason(reason))
       Nil
     }
     connection.Http2Websocket(conn) -> {
       let _sent =
-        http2_websocket.send_close(conn, to_internal_close_reason(reason))
+        http2_websocket.send_close_frame(conn, to_internal_close_reason(reason))
       Nil
     }
   }
@@ -1951,13 +1959,13 @@ pub fn websocket(
   case request.body {
     connection.Http1(conn) ->
       case http1_websocket.handshake(request.method, conn) {
-        Ok(http1_websocket.Handshake(accept:, compression:)) -> {
+        Ok(http1_websocket.Handshake(accept_value:, compression:)) -> {
           let context = websocks.create_context(compression, websocks.Server)
 
           response.Response(
             status: 101,
-            headers: handshake_headers(accept, compression),
-            body: Websocket(connection.WebsocketMetadata(
+            headers: handshake_headers(accept_value, compression),
+            body: Websocket(connection.WebsocketSession(
               context:,
               handler: socket,
             )),
@@ -1974,14 +1982,14 @@ pub fn websocket(
         }
       }
     connection.Http2(conn) ->
-      case http2_websocket.handshake(request, conn.protocol) {
+      case http2_websocket.handshake(request, conn.connect_protocol) {
         Ok(http2_websocket.Handshake(compression:)) -> {
           let context = websocks.create_context(compression, websocks.Server)
 
           response.Response(
             status: 200,
             headers: extension_headers(compression),
-            body: Websocket(connection.WebsocketMetadata(
+            body: Websocket(connection.WebsocketSession(
               context:,
               handler: socket,
             )),

@@ -5,6 +5,9 @@
 - Replace the `date` header clock with `gnomon`.
 - Optimize the timer.
 - Reuse an HTTP/1.1 connection's `date` header line.
+- Refactor the HTTP/1 parser.
+- Perform variables, functoions and types renaming accross the whole internal
+  codebase.
 
 ## v9.0.0 - 30.09.2026
 

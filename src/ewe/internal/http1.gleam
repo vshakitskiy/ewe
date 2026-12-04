@@ -23,10 +23,10 @@ import tup/socket
 pub type State {
   State(
     handler: connection.Handler,
-    self: process.Subject(connection.Message),
-    buffer: BitArray,
+    connection_messages: process.Subject(connection.ConnectionMessage),
+    request_buffer: BitArray,
     idle_timer: process.Timer,
-    idle_deadline: Int,
+    idle_deadline_ms: Int,
     options: http1.Options,
     date_cache: option.Option(encoder.CachedDate),
   )
@@ -45,7 +45,7 @@ type Sent {
 }
 
 pub fn handle_message(state: State, connection: tup.Connection) -> Next {
-  case parser.parse(state.buffer, state.options) {
+  case parser.parse(state.request_buffer, state.options) {
     Ok(parser.Complete(head, metadata, remaining)) ->
       handle_request(state, connection, head, metadata, remaining)
     Ok(parser.Incomplete) -> Continue(state)
@@ -60,7 +60,7 @@ pub fn handle_message(state: State, connection: tup.Connection) -> Next {
         _other ->
           parser.error_to_status(error)
           |> encoder.error_response
-          |> refuse(connection, _)
+          |> send_error_response(connection, _)
       }
 
       Close
@@ -69,10 +69,11 @@ pub fn handle_message(state: State, connection: tup.Connection) -> Next {
 }
 
 pub fn rearm_idle_timer(state: State) -> Result(State, Nil) {
-  let remaining = state.idle_deadline - connection.monotonic_ms()
+  let remaining = state.idle_deadline_ms - connection.monotonic_ms()
   case remaining > 0 {
     True -> {
-      let idle_timer = connection.start_idle_timer(state.self, remaining)
+      let idle_timer =
+        connection.start_idle_timer(state.connection_messages, remaining)
       Ok(State(..state, idle_timer:))
     }
     False -> Error(Nil)
@@ -82,29 +83,29 @@ pub fn rearm_idle_timer(state: State) -> Result(State, Nil) {
 fn handle_request(
   state: State,
   connection: tup.Connection,
-  head: parser.Head,
-  metadata: parser.Metadata,
+  head: parser.RequestHead,
+  metadata: parser.RequestMetadata,
   remaining: BitArray,
 ) -> Next {
-  let self = process.new_subject()
+  let request_signals = process.new_subject()
   let #(transport, socket) = tup.socket(connection)
 
-  let body_connection =
-    http1.Connection(
+  let body_reader =
+    http1.RequestBodyReader(
       transport:,
       socket:,
       peer: tup.peer(connection),
-      self:,
-      buffer: remaining,
+      request_signals:,
+      unread_buffer: remaining,
       framing: metadata.framing,
-      read: 0,
-      chunk_remaining: 0,
+      bytes_read: 0,
+      chunk_bytes_remaining: 0,
       options: state.options,
       upgrade: metadata.upgrade,
       expect_continue: metadata.expect_continue,
     )
 
-  let request = to_request(head, connection, body_connection)
+  let request = to_request(head, connection, body_reader)
 
   case rescue.run(fn() { state.handler.respond(request) }) {
     Error(details) -> {
@@ -120,18 +121,19 @@ fn handle_request(
           state.handler.on_crash,
           head,
           http1.CloseAfterResponse,
-          self,
+          request_signals,
         )
       Close
     }
     Ok(response) -> {
-      let drained = drain_messages(self)
-      let ResolvedBody(buffer, body_keep_alive) =
-        resolve_body(body_connection, drained.body, state.options)
+      let drained = drain_request_signals(request_signals)
+      let RequestRemainder(buffer, body_keep_alive) =
+        resolve_body(body_reader, drained.body, state.options)
       let keep_alive =
         http1.and_keep_alive(metadata.keep_alive, body_keep_alive)
 
-      let sent = respond(state, connection, response, head, keep_alive, self)
+      let sent =
+        respond(state, connection, response, head, keep_alive, request_signals)
       case sent {
         Ok(SentKeepAlive(date_cache)) ->
           await_next_request(State(..state, date_cache:), buffer, connection)
@@ -146,9 +148,9 @@ fn respond(
   state: State,
   connection: tup.Connection,
   response: response.Response(connection.Body),
-  head: parser.Head,
+  head: parser.RequestHead,
   keep_alive: http1.KeepAlive,
-  self: process.Subject(http1.Signal),
+  request_signals: process.Subject(http1.RequestSignal),
 ) -> Result(Sent, socket.SocketError) {
   case
     encoder.encode_response(
@@ -161,7 +163,14 @@ fn respond(
   {
     Ok(#(encoded, date_cache)) -> {
       let #(transport, socket) = tup.socket(connection)
-      send_response(encoded, transport, socket, self, state, date_cache)
+      send_response(
+        encoded,
+        transport,
+        socket,
+        request_signals,
+        state,
+        date_cache,
+      )
     }
     Error(error) -> {
       logging.log(logging.Error, encoder.error_to_string(error))
@@ -172,13 +181,16 @@ fn respond(
         encoder.UnsafeHeader(_name) | encoder.InvalidStatus(_status) ->
           encoder.internal_server_error()
       }
-      refuse(connection, response)
+      send_error_response(connection, response)
       Ok(SentClose)
     }
   }
 }
 
-fn refuse(connection: tup.Connection, response: bytes_tree.BytesTree) -> Nil {
+fn send_error_response(
+  connection: tup.Connection,
+  response: bytes_tree.BytesTree,
+) -> Nil {
   let #(transport, socket) = tup.socket(connection)
   let _sent = socket.send(transport, socket, response)
 
@@ -190,8 +202,9 @@ fn await_next_request(
   buffer: BitArray,
   connection: tup.Connection,
 ) -> Next {
-  let idle_deadline = connection.monotonic_ms() + state.options.idle_timeout
-  let state = State(..state, buffer:, idle_deadline:)
+  let idle_deadline_ms =
+    connection.monotonic_ms() + state.options.idle_timeout_ms
+  let state = State(..state, request_buffer: buffer, idle_deadline_ms:)
 
   case buffer {
     <<>> -> Continue(state)
@@ -200,9 +213,9 @@ fn await_next_request(
 }
 
 fn to_request(
-  head: parser.Head,
+  head: parser.RequestHead,
   connection: tup.Connection,
-  body: http1.Connection,
+  body: http1.RequestBodyReader,
 ) -> request.Request(connection.Connection) {
   let scheme = case tup.socket(connection) {
     #(socket.Tcp, _socket) -> http.Http
@@ -225,18 +238,18 @@ fn send_response(
   encoded: encoder.Encoded,
   transport: socket.Transport,
   socket: socket.Socket,
-  self: process.Subject(http1.Signal),
+  request_signals: process.Subject(http1.RequestSignal),
   state: State,
   date_cache: option.Option(encoder.CachedDate),
 ) -> Result(Sent, socket.SocketError) {
-  let encoder.Encoded(head:, keep_alive:, remainder:) = encoded
+  let encoder.Encoded(head:, keep_alive:, body_plan:) = encoded
 
-  case remainder {
-    encoder.NoRemainder -> {
+  case body_plan {
+    encoder.NoBody -> {
       use Nil <- result.try(socket.send(transport, socket, head))
       Ok(to_sent(keep_alive, date_cache))
     }
-    encoder.RemainderInline(body) -> {
+    encoder.InlineBody(body) -> {
       use Nil <- result.try(socket.send(
         transport,
         socket,
@@ -244,25 +257,25 @@ fn send_response(
       ))
       Ok(to_sent(keep_alive, date_cache))
     }
-    encoder.RemainderFile(data) ->
+    encoder.FileBody(data) ->
       case socket.send(transport, socket, head) {
         Error(reason) -> {
           file.release(data)
           Error(reason)
         }
         Ok(Nil) -> {
-          use Nil <- result.try(file.send(transport, socket, data))
+          use Nil <- result.try(file.send_and_close(transport, socket, data))
           Ok(to_sent(keep_alive, date_cache))
         }
       }
-    encoder.RemainderStream(handler: stream_handler, framing:) -> {
+    encoder.StreamingBody(handler: stream_handler, framing:) -> {
       use Nil <- result.try(socket.send(transport, socket, head))
 
       let writer =
         connection.Http1Writer(http1.ResponseWriter(
           transport:,
           socket:,
-          self:,
+          request_signals:,
           framing:,
           keep_alive:,
         ))
@@ -276,18 +289,18 @@ fn send_response(
           Ok(SentClose)
         }
         Ok(Nil) -> {
-          let drained = drain_messages(self)
+          let drained = drain_request_signals(request_signals)
           case drained.stream {
-            option.Some(http1.StreamFinished(keep_alive:)) ->
+            option.Some(http1.ResponseStreamFinished(keep_alive:)) ->
               Ok(to_sent(keep_alive, date_cache))
             option.None -> Ok(SentClose)
           }
         }
       }
     }
-    encoder.RemainderWebsocket(context:, handler: websocket_handler) -> {
+    encoder.WebsocketBody(context:, handler: websocket_handler) -> {
       let _cancelled = process.cancel_timer(state.idle_timer)
-      let _timeout = process.receive(state.self, 0)
+      let _timeout = process.receive(state.connection_messages, 0)
       use Nil <- result.try(socket.send(transport, socket, head))
 
       let outcome =
@@ -300,17 +313,17 @@ fn send_response(
         connection.StoppedAbnormal(reason) -> Ok(SentAbnormal(reason))
       }
     }
-    encoder.RemainderSse(handler: sse_handler, framing:) -> {
+    encoder.SseBody(handler: sse_handler, framing:) -> {
       use Nil <- result.try(socket.send(transport, socket, head))
 
       let outcome =
-        http1.SseConnection(transport:, socket:, self:, framing:)
+        http1.SseConnection(transport:, socket:, request_signals:, framing:)
         |> connection.Http1Sse
         |> sse_handler
 
-      let drained = drain_messages(self)
+      let drained = drain_request_signals(request_signals)
       let stream_keep_alive = case drained.stream {
-        option.Some(http1.StreamFinished(keep_alive:)) -> keep_alive
+        option.Some(http1.ResponseStreamFinished(keep_alive:)) -> keep_alive
         option.None -> http1.CloseAfterResponse
       }
 
@@ -335,77 +348,96 @@ fn to_sent(
   }
 }
 
-type ResolvedBody {
-  ResolvedBody(leftover: BitArray, keep_alive: http1.KeepAlive)
+type RequestRemainder {
+  RequestRemainder(next_request_bytes: BitArray, keep_alive: http1.KeepAlive)
 }
 
 fn resolve_body(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   drained: option.Option(http1.BodySignal),
   options: http1.Options,
-) -> ResolvedBody {
+) -> RequestRemainder {
   case drained {
-    option.Some(http1.BodyDrained(leftover)) ->
-      ResolvedBody(leftover, http1.KeepAlive)
+    option.Some(http1.BodyDrained(next_request_bytes)) ->
+      RequestRemainder(next_request_bytes, http1.KeepAlive)
     option.Some(http1.BodyAbandoned) ->
-      ResolvedBody(<<>>, http1.CloseAfterResponse)
-    option.Some(http1.BodyProgress(buffer:, read:, chunk_remaining:)) ->
-      http1.Connection(
-        ..conn,
-        buffer:,
-        read:,
-        chunk_remaining:,
+      RequestRemainder(<<>>, http1.CloseAfterResponse)
+    option.Some(http1.BodyProgress(
+      unread_buffer:,
+      bytes_read:,
+      chunk_bytes_remaining:,
+    )) ->
+      http1.RequestBodyReader(
+        ..reader,
+        unread_buffer:,
+        bytes_read:,
+        chunk_bytes_remaining:,
         expect_continue: False,
       )
       |> drain_remaining(options)
-    option.None if conn.expect_continue ->
-      ResolvedBody(<<>>, http1.CloseAfterResponse)
-    option.None -> drain_remaining(conn, options)
+    option.None if reader.expect_continue ->
+      RequestRemainder(<<>>, http1.CloseAfterResponse)
+    option.None -> drain_remaining(reader, options)
   }
 }
 
-type Drained {
-  Drained(
+type RequestSignals {
+  RequestSignals(
     body: option.Option(http1.BodySignal),
     stream: option.Option(http1.StreamSignal),
   )
 }
 
-fn drain_messages(self: process.Subject(http1.Signal)) -> Drained {
-  do_drain_messages(self, Drained(body: option.None, stream: option.None))
+fn drain_request_signals(
+  request_signals: process.Subject(http1.RequestSignal),
+) -> RequestSignals {
+  do_drain_request_signals(
+    request_signals,
+    RequestSignals(body: option.None, stream: option.None),
+  )
 }
 
-fn do_drain_messages(
-  self: process.Subject(http1.Signal),
-  acc: Drained,
-) -> Drained {
-  case process.receive(self, 0) {
+fn do_drain_request_signals(
+  request_signals: process.Subject(http1.RequestSignal),
+  acc: RequestSignals,
+) -> RequestSignals {
+  case process.receive(request_signals, 0) {
     Ok(http1.BodySignal(signal)) ->
-      do_drain_messages(self, Drained(..acc, body: option.Some(signal)))
+      do_drain_request_signals(
+        request_signals,
+        RequestSignals(..acc, body: option.Some(signal)),
+      )
     Ok(http1.StreamSignal(signal)) ->
-      do_drain_messages(self, Drained(..acc, stream: option.Some(signal)))
+      do_drain_request_signals(
+        request_signals,
+        RequestSignals(..acc, stream: option.Some(signal)),
+      )
     Error(Nil) -> acc
   }
 }
 
 fn drain_remaining(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   options: http1.Options,
-) -> ResolvedBody {
-  let http1.Connection(read:, ..) = conn
-  do_drain_remaining(conn, read + options.auto_drain_limit, options)
+) -> RequestRemainder {
+  let http1.RequestBodyReader(bytes_read:, ..) = reader
+  do_drain_remaining(
+    reader,
+    bytes_read + options.auto_drain_limit_bytes,
+    options,
+  )
 }
 
 fn do_drain_remaining(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   limit: Int,
   options: http1.Options,
-) -> ResolvedBody {
-  case pull_chunk(conn, options.auto_drain_chunk_bytes, limit) {
+) -> RequestRemainder {
+  case pull_chunk(reader, options.auto_drain_chunk_bytes, limit) {
     Ok(PulledChunk(_data, next)) -> do_drain_remaining(next, limit, options)
     Ok(PulledDone(_trailers, leftover)) ->
-      ResolvedBody(leftover, http1.KeepAlive)
-    Error(_reason) -> ResolvedBody(<<>>, http1.CloseAfterResponse)
+      RequestRemainder(leftover, http1.KeepAlive)
+    Error(_reason) -> RequestRemainder(<<>>, http1.CloseAfterResponse)
   }
 }
 
@@ -415,60 +447,71 @@ pub type BodyError {
 }
 
 pub fn read_body(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   limit: Int,
 ) -> Result(#(BitArray, List(#(String, String))), BodyError) {
-  let http1.Connection(self:, framing:, ..) = conn
+  let http1.RequestBodyReader(request_signals:, framing:, ..) = reader
 
-  case framing, consume_body(conn, limit, []) {
+  case framing, consume_body(reader, limit, []) {
     _framing, Ok(#(body, trailers, leftover)) -> {
-      send_body_signal(self, http1.BodyDrained(leftover:))
+      send_body_signal(
+        request_signals,
+        http1.BodyDrained(next_request_bytes: leftover),
+      )
       Ok(#(body, trailers))
     }
     http1.Fixed(_length), Error(BodyTooLarge) -> Error(BodyTooLarge)
     _framing, Error(error) -> {
-      send_body_signal(self, http1.BodyAbandoned)
+      send_body_signal(request_signals, http1.BodyAbandoned)
       Error(error)
     }
   }
 }
 
 fn send_body_signal(
-  self: process.Subject(http1.Signal),
+  request_signals: process.Subject(http1.RequestSignal),
   signal: http1.BodySignal,
 ) -> Nil {
-  process.send(self, http1.BodySignal(signal))
+  process.send(request_signals, http1.BodySignal(signal))
 }
 
-pub type ChunkRead {
-  Chunk(data: BitArray, connection: http1.Connection)
+pub type BodyReadEvent {
+  Chunk(data: BitArray, connection: http1.RequestBodyReader)
   Done(trailers: List(#(String, String)))
 }
 
 pub fn read_body_chunk(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   max_chunk_bytes max_chunk_bytes: Int,
   limit limit: Int,
-) -> Result(ChunkRead, BodyError) {
-  let self = conn.self
+) -> Result(BodyReadEvent, BodyError) {
+  let request_signals = reader.request_signals
 
-  case pull_chunk(conn, max_chunk_bytes, limit) {
+  case pull_chunk(reader, max_chunk_bytes, limit) {
     Ok(PulledChunk(data, next)) -> {
-      let http1.Connection(buffer:, read:, chunk_remaining:, ..) = next
+      let http1.RequestBodyReader(
+        unread_buffer:,
+        bytes_read:,
+        chunk_bytes_remaining:,
+        ..,
+      ) = next
       send_body_signal(
-        self,
-        http1.BodyProgress(buffer:, read:, chunk_remaining:),
+        request_signals,
+        http1.BodyProgress(unread_buffer:, bytes_read:, chunk_bytes_remaining:),
       )
 
       Ok(Chunk(data, next))
     }
     Ok(PulledDone(trailers, leftover)) -> {
-      send_body_signal(self, http1.BodyDrained(leftover:))
+      send_body_signal(
+        request_signals,
+        http1.BodyDrained(next_request_bytes: leftover),
+      )
 
       Ok(Done(trailers))
     }
     Error(error) -> {
-      send_body_signal(self, http1.BodyAbandoned)
+      send_body_signal(request_signals, http1.BodyAbandoned)
 
       Error(error)
     }
@@ -476,11 +519,11 @@ pub fn read_body_chunk(
 }
 
 fn consume_body(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   limit: Int,
   chunks: List(BitArray),
 ) -> Result(#(BitArray, List(#(String, String)), BitArray), BodyError) {
-  case pull_chunk(conn, limit, limit) {
+  case pull_chunk(reader, limit, limit) {
     Ok(PulledChunk(data, next)) -> consume_body(next, limit, [data, ..chunks])
     Ok(PulledDone(trailers, leftover)) ->
       Ok(#(join_chunks(chunks), trailers, leftover))
@@ -506,64 +549,81 @@ fn to_body_result(
   }
 }
 
-pub type Pulled {
-  PulledChunk(data: BitArray, connection: http1.Connection)
-  PulledDone(trailers: List(#(String, String)), leftover: BitArray)
+pub type BodyPull {
+  PulledChunk(data: BitArray, connection: http1.RequestBodyReader)
+  PulledDone(trailers: List(#(String, String)), next_request_bytes: BitArray)
 }
 
 pub fn pull_chunk(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   max_chunk_bytes: Int,
   limit: Int,
-) -> Result(Pulled, BodyError) {
-  let http1.Connection(buffer:, framing:, read:, chunk_remaining:, ..) = conn
+) -> Result(BodyPull, BodyError) {
+  let http1.RequestBodyReader(
+    unread_buffer: buffer,
+    framing:,
+    bytes_read:,
+    chunk_bytes_remaining:,
+    ..,
+  ) = reader
 
   case framing {
     http1.NoBody -> Ok(PulledDone([], buffer))
     http1.Fixed(length) if length > limit -> Error(BodyTooLarge)
     http1.Fixed(length) ->
-      send_continue(conn)
-      |> pull_fixed_chunk(length, read, max_chunk_bytes)
+      send_continue(reader)
+      |> pull_fixed_chunk(length, bytes_read, max_chunk_bytes)
       |> to_body_result
     http1.Chunked ->
-      send_continue(conn)
-      |> pull_chunked_chunk(limit, read, chunk_remaining, max_chunk_bytes)
+      send_continue(reader)
+      |> pull_chunked_body_slice(
+        limit,
+        bytes_read,
+        chunk_bytes_remaining,
+        max_chunk_bytes,
+      )
       |> to_body_result
   }
 }
 
-fn send_continue(conn: http1.Connection) -> http1.Connection {
-  case conn.expect_continue {
-    False -> conn
+fn send_continue(reader: http1.RequestBodyReader) -> http1.RequestBodyReader {
+  case reader.expect_continue {
+    False -> reader
     True -> {
-      let continue = bytes_tree.from_bit_array(encoder.continue)
-      let _sent = socket.send(conn.transport, conn.socket, continue)
-      http1.Connection(..conn, expect_continue: False)
+      let continue = bytes_tree.from_bit_array(encoder.continue_response)
+      let _sent = socket.send(reader.transport, reader.socket, continue)
+      http1.RequestBodyReader(..reader, expect_continue: False)
     }
   }
 }
 
 fn pull_fixed_chunk(
-  conn: http1.Connection,
+  reader: http1.RequestBodyReader,
   length: Int,
-  read: Int,
+  bytes_read: Int,
   max_chunk_bytes: Int,
-) -> Result(Pulled, parser.ParseError) {
-  let http1.Connection(transport:, socket:, buffer:, ..) = conn
+) -> Result(BodyPull, parser.ParseError) {
+  let http1.RequestBodyReader(transport:, socket:, unread_buffer: buffer, ..) =
+    reader
 
-  case length - read {
+  case length - bytes_read {
     0 -> Ok(PulledDone([], buffer))
     remaining -> {
-      let want = int.min(remaining, max_chunk_bytes)
+      let slice_bytes = int.min(remaining, max_chunk_bytes)
       use #(data, leftover) <- result.try(read_exact(
         transport,
         socket,
         buffer,
-        want,
-        conn.options.body_read_timeout,
+        slice_bytes,
+        reader.options.body_read_timeout_ms,
       ))
-      let conn = http1.Connection(..conn, buffer: leftover, read: read + want)
-      Ok(PulledChunk(data, conn))
+      let reader =
+        http1.RequestBodyReader(
+          ..reader,
+          unread_buffer: leftover,
+          bytes_read: bytes_read + slice_bytes,
+        )
+      Ok(PulledChunk(data, reader))
     }
   }
 }
@@ -592,23 +652,29 @@ fn read_exact(
   }
 }
 
-fn pull_chunked_chunk(
-  conn: http1.Connection,
+fn pull_chunked_body_slice(
+  reader: http1.RequestBodyReader,
   limit: Int,
-  read: Int,
-  chunk_remaining: Int,
+  bytes_read: Int,
+  chunk_bytes_remaining: Int,
   max_chunk_bytes: Int,
-) -> Result(Pulled, parser.ParseError) {
-  let http1.Connection(transport:, socket:, buffer:, options:, ..) = conn
+) -> Result(BodyPull, parser.ParseError) {
+  let http1.RequestBodyReader(
+    transport:,
+    socket:,
+    unread_buffer: buffer,
+    options:,
+    ..,
+  ) = reader
 
-  case chunk_remaining {
+  case chunk_bytes_remaining {
     0 -> {
       use #(size, buffer) <- result.try(
         pull_until(
           transport,
           socket,
           buffer,
-          options.body_read_timeout,
+          options.body_read_timeout_ms,
           parse_chunk_line(_, options),
         ),
       )
@@ -620,7 +686,7 @@ fn pull_chunked_chunk(
               transport,
               socket,
               buffer,
-              options.body_read_timeout,
+              options.body_read_timeout_ms,
             )
             parser.parse_headers(
               buffer,
@@ -633,26 +699,28 @@ fn pull_chunked_chunk(
 
           Ok(PulledDone(trailers, buffer))
         }
-        size if read + size > limit -> Error(parser.ChunkTooLarge)
+        size if bytes_read + size > limit -> Error(parser.ChunkTooLarge)
         size ->
-          http1.Connection(..conn, buffer:)
-          |> take_chunk_slice(read, size, max_chunk_bytes)
+          http1.RequestBodyReader(..reader, unread_buffer: buffer)
+          |> take_chunk_slice(bytes_read, size, max_chunk_bytes)
       }
     }
-    remaining -> take_chunk_slice(conn, read, remaining, max_chunk_bytes)
+    remaining ->
+      take_chunk_slice(reader, bytes_read, remaining, max_chunk_bytes)
   }
 }
 
 fn take_chunk_slice(
-  conn: http1.Connection,
-  read: Int,
-  chunk_remaining: Int,
+  reader: http1.RequestBodyReader,
+  bytes_read: Int,
+  chunk_bytes_remaining: Int,
   max_chunk_bytes: Int,
-) -> Result(Pulled, parser.ParseError) {
-  let http1.Connection(transport:, socket:, buffer:, ..) = conn
+) -> Result(BodyPull, parser.ParseError) {
+  let http1.RequestBodyReader(transport:, socket:, unread_buffer: buffer, ..) =
+    reader
 
-  let want = int.min(chunk_remaining, max_chunk_bytes)
-  let slice = case want == chunk_remaining {
+  let slice_bytes = int.min(chunk_bytes_remaining, max_chunk_bytes)
+  let slice = case slice_bytes == chunk_bytes_remaining {
     True -> LastSlice
     False -> PartialSlice
   }
@@ -662,19 +730,19 @@ fn take_chunk_slice(
       transport,
       socket,
       buffer,
-      conn.options.body_read_timeout,
+      reader.options.body_read_timeout_ms,
     )
-    take_chunk_prefix(buffer, want, slice)
+    take_chunk_prefix(buffer, slice_bytes, slice)
   })
 
-  let conn =
-    http1.Connection(
-      ..conn,
-      buffer:,
-      read: read + want,
-      chunk_remaining: chunk_remaining - want,
+  let reader =
+    http1.RequestBodyReader(
+      ..reader,
+      unread_buffer: buffer,
+      bytes_read: bytes_read + slice_bytes,
+      chunk_bytes_remaining: chunk_bytes_remaining - slice_bytes,
     )
-  Ok(PulledChunk(data, conn))
+  Ok(PulledChunk(data, reader))
 }
 
 fn pull_until(
@@ -682,12 +750,12 @@ fn pull_until(
   socket: socket.Socket,
   buffer: BitArray,
   timeout: Int,
-  step: fn(BitArray) -> parser.Step(a),
+  step: fn(BitArray) -> parser.ParseStep(a),
 ) -> Result(a, parser.ParseError) {
   case step(buffer) {
     parser.StepDone(value) -> Ok(value)
     parser.ParseError(error) -> Error(error)
-    parser.More ->
+    parser.NeedMoreData ->
       case socket.receive(transport, socket, 0, socket.Milliseconds(timeout)) {
         Ok(more) ->
           pull_until(
@@ -705,10 +773,10 @@ fn pull_until(
 fn parse_chunk_line(
   buffer: BitArray,
   options: http1.Options,
-) -> parser.Step(#(Int, BitArray)) {
+) -> parser.ParseStep(#(Int, BitArray)) {
   use #(line, remaining) <- parser.try_step(parser.extract_line(
     buffer,
-    options.max_chunk_size_line,
+    options.max_chunk_size_line_bytes,
     parser.ChunkSizeLineTooLong,
     parser.BadChunkSize,
   ))
@@ -716,7 +784,7 @@ fn parse_chunk_line(
   parser.StepDone(#(size, remaining))
 }
 
-fn parse_chunk_size(line: BitArray) -> parser.Step(Int) {
+fn parse_chunk_size(line: BitArray) -> parser.ParseStep(Int) {
   case parse_hex_digits(line, 0, False) {
     Ok(size) -> parser.StepDone(size)
     Error(Nil) -> parser.ParseError(parser.BadChunkSize)
@@ -735,7 +803,11 @@ const ascii_upper_a = 65
 
 const ascii_upper_f = 70
 
-fn parse_hex_digits(bits: BitArray, acc: Int, any: Bool) -> Result(Int, Nil) {
+fn parse_hex_digits(
+  bits: BitArray,
+  acc: Int,
+  seen_digit: Bool,
+) -> Result(Int, Nil) {
   case bits {
     <<byte, remaining:bits>> if byte >= ascii_zero && byte <= ascii_nine ->
       parse_hex_digits(remaining, acc * 16 + { byte - ascii_zero }, True)
@@ -751,8 +823,8 @@ fn parse_hex_digits(bits: BitArray, acc: Int, any: Bool) -> Result(Int, Nil) {
         acc * 16 + { byte - ascii_upper_a + 10 },
         True,
       )
-    <<>> if any -> Ok(acc)
-    _extension if any ->
+    <<>> if seen_digit -> Ok(acc)
+    _extension if seen_digit ->
       case valid_chunk_extensions(bits) {
         True -> Ok(acc)
         False -> Error(Nil)
@@ -768,35 +840,35 @@ type Slice {
 
 fn take_chunk_prefix(
   buffer: BitArray,
-  want: Int,
+  slice_bytes: Int,
   slice: Slice,
-) -> parser.Step(#(BitArray, BitArray)) {
+) -> parser.ParseStep(#(BitArray, BitArray)) {
   case slice {
     LastSlice ->
       case buffer {
-        <<data:bytes-size(want), "\r\n", remaining:bits>> ->
+        <<data:bytes-size(slice_bytes), "\r\n", remaining:bits>> ->
           parser.StepDone(#(data, remaining))
         _buffer ->
-          case bit_array.byte_size(buffer) < want + 2 {
-            True -> parser.More
+          case bit_array.byte_size(buffer) < slice_bytes + 2 {
+            True -> parser.NeedMoreData
             False -> parser.ParseError(parser.BadChunkFraming)
           }
       }
     PartialSlice ->
       case buffer {
-        <<data:bytes-size(want), remaining:bits>> ->
+        <<data:bytes-size(slice_bytes), remaining:bits>> ->
           parser.StepDone(#(data, remaining))
-        _buffer -> parser.More
+        _buffer -> parser.NeedMoreData
       }
   }
 }
 
 pub type SocketEvent(user_message) {
   UserMessage(user_message)
-  Packet(BitArray)
+  SocketData(BitArray)
   Closed
   Failed(reason: String)
-  Exhausted
+  SocketPassive
   Exited(connection.Exit)
 }
 
@@ -810,13 +882,13 @@ pub fn socket_selector(
   |> process.select_record(atom.create("ssl_closed"), 1, closed)
   |> process.select_record(atom.create("tcp_error"), 2, failed)
   |> process.select_record(atom.create("ssl_error"), 2, failed)
-  |> process.select_record(atom.create("tcp_passive"), 1, exhausted)
-  |> process.select_record(atom.create("ssl_passive"), 1, exhausted)
+  |> process.select_record(atom.create("tcp_passive"), 1, socket_passive)
+  |> process.select_record(atom.create("ssl_passive"), 1, socket_passive)
   |> connection.select_exits(Exited)
 }
 
 fn packet(record: dynamic.Dynamic) -> SocketEvent(user_message) {
-  Packet(socket_payload(record))
+  SocketData(socket_payload(record))
 }
 
 fn closed(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
@@ -829,16 +901,16 @@ fn failed(record: dynamic.Dynamic) -> SocketEvent(user_message) {
   |> Failed
 }
 
-fn exhausted(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
-  Exhausted
+fn socket_passive(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
+  SocketPassive
 }
 
-pub fn activate(
+pub fn activate_socket_batch(
   transport: socket.Transport,
   socket: socket.Socket,
 ) -> Result(Nil, socket.SocketError) {
   socket.set_options(transport, socket, [
-    socket.Active(socket.Packets(http1.active_count)),
+    socket.Active(socket.Packets(http1.session_active_count)),
   ])
   |> result.replace_error(socket.Closed)
 }

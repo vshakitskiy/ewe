@@ -15,7 +15,7 @@ pub type FileError {
   InvalidLimit
 }
 
-pub fn resolve(
+pub fn prepare(
   conn: connection.Connection,
   path: String,
   offset: option.Option(Int),
@@ -23,37 +23,40 @@ pub fn resolve(
 ) -> Result(connection.File, FileError) {
   case conn {
     connection.Http1(_conn) -> {
-      use handle <- result.try(open(path))
+      use descriptor <- result.try(open(path))
 
-      case size(handle) |> result.try(range(_, offset, limit)) {
+      case
+        size(descriptor)
+        |> result.try(clamp_range(_, offset, limit))
+      {
         Ok(#(offset, length)) ->
-          Ok(connection.OpenFile(handle:, offset:, length:))
+          Ok(connection.OpenFile(descriptor:, offset:, length:))
         Error(error) -> {
-          close(handle)
+          close(descriptor)
           Error(error)
         }
       }
     }
     connection.Http2(_connection) -> {
-      use size <- result.try(stat(path))
-      use #(offset, length) <- result.map(range(size, offset, limit))
+      use file_size <- result.try(stat(path))
+      use #(offset, length) <- result.map(clamp_range(file_size, offset, limit))
 
       connection.PendingFile(path:, offset:, length:)
     }
   }
 }
 
-fn range(
-  size: Int,
+fn clamp_range(
+  file_size: Int,
   offset: option.Option(Int),
   limit: option.Option(Int),
 ) -> Result(#(Int, Int), FileError) {
   let offset = option.unwrap(offset, 0)
 
-  case offset >= 0 && offset <= size {
+  case offset >= 0 && offset <= file_size {
     False -> Error(InvalidOffset)
     True -> {
-      let available = size - offset
+      let available = file_size - offset
 
       case limit {
         option.None -> Ok(#(offset, available))
@@ -66,7 +69,7 @@ fn range(
 
 pub fn release(file: connection.File) -> Nil {
   case file {
-    connection.OpenFile(handle:, ..) -> close(handle)
+    connection.OpenFile(descriptor:, ..) -> close(descriptor)
     connection.PendingFile(..) -> Nil
   }
 }
@@ -83,14 +86,14 @@ pub fn release_body(body: connection.Body) -> Nil {
   }
 }
 
-pub fn send(
+pub fn send_and_close(
   transport: socket.Transport,
   socket: socket.Socket,
   file: connection.File,
 ) -> Result(Nil, socket.SocketError) {
   case file {
-    connection.OpenFile(handle:, offset:, length:) ->
-      send_handle(transport, socket, handle, offset, length)
+    connection.OpenFile(descriptor:, offset:, length:) ->
+      send_handle(transport, socket, descriptor, offset, length)
     connection.PendingFile(..) ->
       panic as "an unopened file cannot be written to an HTTP/1 socket"
   }
@@ -99,20 +102,20 @@ pub fn send(
 fn send_handle(
   transport: socket.Transport,
   socket: socket.Socket,
-  handle: connection.FileDescriptor,
+  descriptor: connection.FileDescriptor,
   offset: Int,
   length: Int,
 ) -> Result(Nil, socket.SocketError) {
-  let sent = send_chunk(transport, socket, handle, offset, length)
+  let sent = send_range(transport, socket, descriptor, offset, length)
 
-  close(handle)
+  close(descriptor)
   sent
 }
 
-pub fn send_chunk(
+pub fn send_range(
   transport: socket.Transport,
   socket: socket.Socket,
-  handle: connection.FileDescriptor,
+  descriptor: connection.FileDescriptor,
   offset: Int,
   length: Int,
 ) -> Result(Nil, socket.SocketError) {
@@ -120,27 +123,28 @@ pub fn send_chunk(
     0 -> Ok(Nil)
     _length ->
       case transport {
-        socket.Tcp -> do_sendfile(handle, socket, offset, length)
-        socket.Ssl -> send_chunks(transport, socket, handle, offset, length)
+        socket.Tcp -> sendfile_range(descriptor, socket, offset, length)
+        socket.Ssl ->
+          send_tls_range(transport, socket, descriptor, offset, length)
       }
   }
 }
 
-const chunk_size = 65_536
+const tls_read_chunk_bytes = 65_536
 
-fn send_chunks(
+fn send_tls_range(
   transport: socket.Transport,
   socket: socket.Socket,
-  handle: connection.FileDescriptor,
+  descriptor: connection.FileDescriptor,
   offset: Int,
   remaining: Int,
 ) -> Result(Nil, socket.SocketError) {
   case remaining {
     0 -> Ok(Nil)
     _remaining -> {
-      let amount = int.min(remaining, chunk_size)
+      let amount = int.min(remaining, tls_read_chunk_bytes)
       use data <- result.try(
-        read(handle, offset, amount)
+        read(descriptor, offset, amount)
         |> result.replace_error(
           socket.Failure(dynamic.string("could not read the file")),
         ),
@@ -151,10 +155,10 @@ fn send_chunks(
         bytes_tree.from_bit_array(data),
       ))
 
-      send_chunks(
+      send_tls_range(
         transport,
         socket,
-        handle,
+        descriptor,
         offset + amount,
         remaining - amount,
       )
@@ -164,7 +168,7 @@ fn send_chunks(
 
 @external(erlang, "ewe_ffi", "file_read")
 pub fn read(
-  handle: connection.FileDescriptor,
+  descriptor: connection.FileDescriptor,
   offset: Int,
   length: Int,
 ) -> Result(BitArray, FileError)
@@ -180,18 +184,18 @@ pub fn read_range(
 fn stat(path: String) -> Result(Int, FileError)
 
 @external(erlang, "ewe_ffi", "sendfile")
-fn do_sendfile(
-  handle: connection.FileDescriptor,
+fn sendfile_range(
+  descriptor: connection.FileDescriptor,
   socket: socket.Socket,
   offset: Int,
-  bytes: Int,
+  length: Int,
 ) -> Result(Nil, socket.SocketError)
 
 @external(erlang, "ewe_ffi", "file_open")
 pub fn open(path: String) -> Result(connection.FileDescriptor, FileError)
 
 @external(erlang, "ewe_ffi", "file_size")
-fn size(handle: connection.FileDescriptor) -> Result(Int, FileError)
+fn size(descriptor: connection.FileDescriptor) -> Result(Int, FileError)
 
 @external(erlang, "ewe_ffi", "file_close")
-pub fn close(handle: connection.FileDescriptor) -> Nil
+pub fn close(descriptor: connection.FileDescriptor) -> Nil

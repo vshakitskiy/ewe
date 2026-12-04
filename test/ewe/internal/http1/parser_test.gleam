@@ -7,7 +7,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 
-fn parse(buffer: BitArray) -> Result(parser.Parsed, parser.ParseError) {
+fn parse(buffer: BitArray) -> Result(parser.HeadParse, parser.ParseError) {
   parser.parse(buffer, http1.default_options())
 }
 
@@ -74,7 +74,8 @@ pub fn configured_max_request_line_is_applied_test() -> Nil {
   let buffer = <<
     "GET /a/fairly/long/path HTTP/1.1\r\nHost: example.com\r\n",
   >>
-  let options = http1.Options(..http1.default_options(), max_request_line: 8)
+  let options =
+    http1.Options(..http1.default_options(), max_request_line_bytes: 8)
 
   assert parser.parse(buffer, options) == Error(parser.RequestLineTooLong)
 }
@@ -267,7 +268,8 @@ pub fn configured_max_headers_is_applied_test() -> Nil {
 
 pub fn configured_max_header_line_is_applied_test() -> Nil {
   let buffer = <<"GET / HTTP/1.1\r\nHost: example.com\r\n">>
-  let options = http1.Options(..http1.default_options(), max_header_line: 4)
+  let options =
+    http1.Options(..http1.default_options(), max_header_line_bytes: 4)
 
   assert parser.parse(buffer, options) == Error(parser.HeaderLineTooLong)
 }
@@ -401,8 +403,8 @@ pub fn strict_values_preserve_partial_input_and_limit_precedence_test() -> Nil {
       assert parse(prefix) == Ok(parser.Incomplete)
       assert parse(<<prefix:bits, "\r">>) == Ok(parser.Incomplete)
       assert parse(<<prefix:bits, "\r\n">>) == Error(parser.BadHeader)
-      assert parse_trailers(line) == parser.More
-      assert parse_trailers(<<line:bits, "\r">>) == parser.More
+      assert parse_trailers(line) == parser.NeedMoreData
+      assert parse_trailers(<<line:bits, "\r">>) == parser.NeedMoreData
       assert parse_trailers(<<line:bits, "\r\n">>)
         == parser.ParseError(parser.BadHeader)
 
@@ -410,7 +412,10 @@ pub fn strict_values_preserve_partial_input_and_limit_precedence_test() -> Nil {
       assert parser.parse(<<prefix:bits, "\r\n\r\n">>, options)
         == Error(parser.TooManyHeaders)
       let options =
-        http1.Options(..options, max_header_line: bit_array.byte_size(line) - 1)
+        http1.Options(
+          ..options,
+          max_header_line_bytes: bit_array.byte_size(line) - 1,
+        )
       assert parser.parse(<<prefix:bits, "\r\n\r\n">>, options)
         == Error(parser.HeaderLineTooLong)
     },
@@ -418,7 +423,8 @@ pub fn strict_values_preserve_partial_input_and_limit_precedence_test() -> Nil {
 }
 
 pub fn exact_field_line_limit_with_split_crlf_test() -> Nil {
-  let options = http1.Options(..http1.default_options(), max_header_line: 4)
+  let options =
+    http1.Options(..http1.default_options(), max_header_line_bytes: 4)
   let prefix = <<"GET / HTTP/1.0\r\nx: a\r">>
 
   assert parser.parse(prefix, options) == Ok(parser.Incomplete)
@@ -652,7 +658,7 @@ pub fn trailer_values_use_the_same_validation_and_whitespace_rules_test() -> Nil
 
 fn parse_trailers(
   buffer: BitArray,
-) -> parser.Step(#(List(#(String, String)), parser.HeaderState, BitArray)) {
+) -> parser.ParseStep(#(List(#(String, String)), parser.HeaderState, BitArray)) {
   parser.parse_headers(
     buffer,
     [],

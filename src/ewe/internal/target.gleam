@@ -77,7 +77,7 @@ pub fn split_host_port(
   }
 }
 
-pub fn parse_authority(
+pub fn split_nonempty_authority(
   authority: BitArray,
 ) -> Result(#(BitArray, option.Option(Int)), Nil) {
   case has_userinfo(authority), split_host_port(authority) {
@@ -135,7 +135,7 @@ fn parse_decimal_digits(bits: BitArray, acc: Int) -> Result(Int, Nil) {
   }
 }
 
-pub fn is_valid_path(method: http.Method, path: String) -> Bool {
+pub fn has_request_path_form(method: http.Method, path: String) -> Bool {
   case path, method {
     "*", http.Options -> True
     "/" <> _remaining, _method -> True
@@ -189,9 +189,9 @@ fn valid_reg_name(host: BitArray) -> Bool {
   }
 }
 
-fn ipvfuture_version(version: BitArray, has_digit: Bool) -> Bool {
-  case version {
-    <<".", address:bits>> if has_digit && address != <<>> ->
+fn ipvfuture_version(version_tail: BitArray, seen_hex_digit: Bool) -> Bool {
+  case version_tail {
+    <<".", address:bits>> if seen_hex_digit && address != <<>> ->
       ipvfuture_address(address)
     <<byte, rest:bits>> -> is_hex(byte) && ipvfuture_version(rest, True)
     _invalid -> False

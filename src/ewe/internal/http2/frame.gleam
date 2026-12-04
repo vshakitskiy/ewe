@@ -3,7 +3,7 @@ import gleam/list
 import gleam/option.{None, Some}
 
 pub type Frame {
-  Data(stream_id: Int, end_stream: Bool, data: BitArray, size: Int)
+  Data(stream_id: Int, end_stream: Bool, data: BitArray, payload_length: Int)
   Headers(
     stream_id: Int,
     end_stream: Bool,
@@ -61,13 +61,13 @@ pub const max_window_size = 2_147_483_647
 
 pub const default_window_size = 65_535
 
-pub const min_frame_size = 16_384
+pub const default_max_frame_size = 16_384
 
 pub const max_frame_size = 16_777_215
 
 pub const default_header_table_size = 4096
 
-pub fn decode(bytes: BitArray, max_size: Int) -> Decoded {
+pub fn decode(bytes: BitArray, max_frame_size: Int) -> Decoded {
   case bytes {
     <<
       length:24,
@@ -77,7 +77,7 @@ pub fn decode(bytes: BitArray, max_size: Int) -> Decoded {
       stream_id:31,
       rest:bits,
     >> ->
-      case length > max_size {
+      case length > max_frame_size {
         True -> ConnectionError(FrameSizeError)
         False ->
           case rest {
@@ -104,18 +104,26 @@ fn decode_payload(
     padded_flag:1,
     end_headers_flag:1,
     _unused:1,
-    end_stream_or_ack:1,
+    end_stream_or_ack_flag:1,
   >> = flags
   let padded = padded_flag == 1
-  let end_stream = end_stream_or_ack == 1
+  let end_stream_or_ack = end_stream_or_ack_flag == 1
 
   case frame_type {
     0x0 -> {
       use <- require_stream(stream_id)
       use content <- unpad(padded, payload)
 
-      let size = bit_array.byte_size(payload)
-      Decoded(Data(stream_id:, end_stream:, data: content, size:), rest)
+      let payload_length = bit_array.byte_size(payload)
+      Decoded(
+        Data(
+          stream_id:,
+          end_stream: end_stream_or_ack,
+          data: content,
+          payload_length:,
+        ),
+        rest,
+      )
     }
     0x1 -> {
       use <- require_stream(stream_id)
@@ -124,7 +132,7 @@ fn decode_payload(
       Decoded(
         Headers(
           stream_id:,
-          end_stream:,
+          end_stream: end_stream_or_ack,
           end_headers: end_headers_flag == 1,
           dependency:,
           fragment:,
@@ -144,13 +152,13 @@ fn decode_payload(
       use <- require_stream(stream_id)
       case payload {
         <<code:32>> ->
-          Decoded(RstStream(stream_id:, error: error_code(code)), rest)
+          Decoded(RstStream(stream_id:, error: decode_error_code(code)), rest)
         _payload -> ConnectionError(FrameSizeError)
       }
     }
     0x4 -> {
       use <- require_connection(stream_id)
-      case end_stream, payload {
+      case end_stream_or_ack, payload {
         True, <<>> -> Decoded(Settings(ack: True, settings: []), rest)
         True, _payload -> ConnectionError(FrameSizeError)
         False, _payload ->
@@ -173,7 +181,7 @@ fn decode_payload(
       use <- require_connection(stream_id)
       case payload {
         <<_opaque:bytes-size(8)>> ->
-          Decoded(Ping(ack: end_stream, data: payload), rest)
+          Decoded(Ping(ack: end_stream_or_ack, data: payload), rest)
         _payload -> ConnectionError(FrameSizeError)
       }
     }
@@ -182,7 +190,7 @@ fn decode_payload(
       case payload {
         <<_reserved:1, last_stream_id:31, code:32, debug:bits>> ->
           Decoded(
-            Goaway(last_stream_id:, error: error_code(code), debug:),
+            Goaway(last_stream_id:, error: decode_error_code(code), debug:),
             rest,
           )
         _payload -> ConnectionError(FrameSizeError)
@@ -283,7 +291,7 @@ fn decode_setting(
     0x3, _value -> Ok(Some(MaxConcurrentStreams(value)))
     0x4, _value if value > max_window_size -> Error(FlowControlError)
     0x4, _value -> Ok(Some(InitialWindowSize(value)))
-    0x5, _value if value < min_frame_size || value > max_frame_size ->
+    0x5, _value if value < default_max_frame_size || value > max_frame_size ->
       Error(ProtocolError)
     0x5, _value -> Ok(Some(MaxFrameSize(value)))
     0x6, _value -> Ok(Some(MaxHeaderListSize(value)))
@@ -296,7 +304,7 @@ fn decode_setting(
 
 pub fn encode(frame: Frame) -> BitArray {
   case frame {
-    Data(stream_id:, end_stream:, data:, size: _size) -> <<
+    Data(stream_id:, end_stream:, data:, payload_length: _payload_length) -> <<
       data_header(stream_id, end_stream, bit_array.byte_size(data)):bits,
       data:bits,
     >>
@@ -340,8 +348,12 @@ pub fn encode(frame: Frame) -> BitArray {
   }
 }
 
-pub fn data_header(stream_id: Int, end_stream: Bool, length: Int) -> BitArray {
-  <<length:24, 0x0:8, flags(end_stream, False):bits, 0:1, stream_id:31>>
+pub fn data_header(
+  stream_id: Int,
+  end_stream: Bool,
+  payload_length: Int,
+) -> BitArray {
+  <<payload_length:24, 0x0:8, flags(end_stream, False):bits, 0:1, stream_id:31>>
 }
 
 fn header(
@@ -385,7 +397,7 @@ fn encode_settings(settings: List(Setting)) -> BitArray {
   <<encoded:bits, identifier:16, value:32>>
 }
 
-fn error_code(code: Int) -> ErrorCode {
+fn decode_error_code(code: Int) -> ErrorCode {
   case code {
     0x0 -> NoError
     0x1 -> ProtocolError

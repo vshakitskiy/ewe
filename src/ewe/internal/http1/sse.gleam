@@ -10,23 +10,23 @@ import tup/socket
 
 type Session(user_state, user_message) {
   Session(
-    conn: http1_connection.SseConnection,
+    session_connection: http1_connection.SseConnection,
     handler: fn(connection.SseConnection, user_state, user_message) ->
       connection.Next(user_state, user_message),
     on_close: fn(user_state) -> Nil,
     selector: process.Selector(http1.SocketEvent(user_message)),
     state: user_state,
-    reuse: Reuse,
+    reuse: InputState,
   )
 }
 
-type Reuse {
-  Clean
-  Spoiled
+type InputState {
+  NoInputReceived
+  InputDiscarded
 }
 
 pub fn run(
-  conn: http1_connection.SseConnection,
+  session_connection: http1_connection.SseConnection,
   on_init: fn(connection.SseConnection, process.Selector(user_message)) ->
     #(user_state, process.Selector(user_message)),
   handler: fn(connection.SseConnection, user_state, user_message) ->
@@ -34,18 +34,18 @@ pub fn run(
   on_close: fn(user_state) -> Nil,
 ) -> connection.Outcome {
   let #(state, messages) =
-    on_init(connection.Http1Sse(conn), process.new_selector())
+    on_init(connection.Http1Sse(session_connection), process.new_selector())
   let session =
     Session(
-      conn:,
+      session_connection:,
       handler:,
       on_close:,
       selector: http1.socket_selector(messages),
       state:,
-      reuse: Clean,
+      reuse: NoInputReceived,
     )
 
-  case activate(conn) {
+  case activate(session_connection) {
     Ok(Nil) -> loop(session)
     Error(reason) -> socket_failed(session, reason)
   }
@@ -53,22 +53,23 @@ pub fn run(
 
 fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
   case process.selector_receive_forever(session.selector) {
-    http1.Packet(_data) -> loop(Session(..session, reuse: Spoiled))
-    http1.Exhausted ->
-      case activate(session.conn) {
+    http1.SocketData(_data) -> loop(Session(..session, reuse: InputDiscarded))
+    http1.SocketPassive ->
+      case activate(session.session_connection) {
         Ok(Nil) -> loop(session)
         Error(reason) -> socket_failed(session, reason)
       }
     http1.Closed | http1.Exited(connection.ParentExited) ->
       abandoned(session, connection.Stopped)
-    http1.Exited(connection.LinkExitedNormally) -> loop(session)
-    http1.Failed(reason) | http1.Exited(connection.LinkFailed(reason)) ->
+    http1.Exited(connection.LinkedProcessExitedNormally) -> loop(session)
+    http1.Failed(reason)
+    | http1.Exited(connection.LinkedProcessFailed(reason)) ->
       abandoned(session, connection.StoppedAbnormal(reason))
     http1.UserMessage(message) -> {
-      let handle = connection.Http1Sse(session.conn)
+      let handle = connection.Http1Sse(session.session_connection)
 
       case
-        rescue.next("server-sent events handler", fn() {
+        rescue.run_message_handler("server-sent events handler", fn() {
           session.handler(handle, session.state, message)
         })
       {
@@ -80,7 +81,7 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
           loop(Session(..session, state:, selector:))
         }
         connection.Stop ->
-          ended(session, connection.Stopped, keep_alive(session.reuse))
+          finish_session(session, connection.Stopped, keep_alive(session.reuse))
         connection.StopAbnormal(reason) ->
           abandoned(session, connection.StoppedAbnormal(reason))
       }
@@ -88,10 +89,10 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
   }
 }
 
-fn keep_alive(reuse: Reuse) -> http1_connection.KeepAlive {
+fn keep_alive(reuse: InputState) -> http1_connection.KeepAlive {
   case reuse {
-    Clean -> http1_connection.KeepAlive
-    Spoiled -> http1_connection.CloseAfterResponse
+    NoInputReceived -> http1_connection.KeepAlive
+    InputDiscarded -> http1_connection.CloseAfterResponse
   }
 }
 
@@ -108,22 +109,27 @@ fn abandoned(
   session: Session(user_state, user_message),
   outcome: connection.Outcome,
 ) -> connection.Outcome {
-  ended(session, outcome, http1_connection.CloseAfterResponse)
+  finish_session(session, outcome, http1_connection.CloseAfterResponse)
 }
 
-fn ended(
+fn finish_session(
   session: Session(user_state, user_message),
   outcome: connection.Outcome,
   keep_alive: http1_connection.KeepAlive,
 ) -> connection.Outcome {
-  let conn = session.conn
-  let _sent = encoder.end_stream(conn.transport, conn.socket, conn.framing)
+  let session_connection = session.session_connection
+  let _sent =
+    encoder.end_stream(
+      session_connection.transport,
+      session_connection.socket,
+      session_connection.framing,
+    )
 
-  http1_connection.StreamFinished(keep_alive:)
+  http1_connection.ResponseStreamFinished(keep_alive:)
   |> http1_connection.StreamSignal
-  |> process.send(conn.self, _)
+  |> process.send(session_connection.request_signals, _)
 
-  rescue.logged("server-sent events close handler", fn() {
+  rescue.run_and_log("server-sent events close handler", fn() {
     session.on_close(session.state)
   })
 
@@ -131,16 +137,19 @@ fn ended(
 }
 
 pub fn send(
-  conn: http1_connection.SseConnection,
+  session_connection: http1_connection.SseConnection,
   event: sse.Event,
 ) -> Result(Nil, socket.SocketError) {
   sse.encode(event)
-  |> encoder.frame(conn.framing)
-  |> socket.send(conn.transport, conn.socket, _)
+  |> encoder.frame_stream_chunk(session_connection.framing)
+  |> socket.send(session_connection.transport, session_connection.socket, _)
 }
 
 fn activate(
-  conn: http1_connection.SseConnection,
+  session_connection: http1_connection.SseConnection,
 ) -> Result(Nil, socket.SocketError) {
-  http1.activate(conn.transport, conn.socket)
+  http1.activate_socket_batch(
+    session_connection.transport,
+    session_connection.socket,
+  )
 }

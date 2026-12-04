@@ -23,19 +23,19 @@ pub fn small_pieces_are_joined_into_one_frame_test() -> Nil {
   assert bytes == <<"abcde">>
   assert size == 5
   assert !last
-  assert outbox.size(rest) == 1
+  assert outbox.queued_bytes(rest) == 1
 
   let #(bytes, _size, _last, rest) = take(rest, 5)
 
   assert bytes == <<"f">>
-  assert outbox.size(rest) == 0
+  assert outbox.queued_bytes(rest) == 0
 }
 
 pub fn the_last_piece_of_a_finished_body_ends_it_test() -> Nil {
   let box =
     outbox.new()
     |> outbox.push(outbox.bytes(<<"abcdef">>))
-    |> outbox.finish
+    |> outbox.end_input
 
   let #(_first, _first_size, first_is_final, rest) = take(box, 4)
   let #(final, _final_size, final_is_final, _empty) = take(rest, 4)
@@ -51,7 +51,7 @@ pub fn a_file_is_read_into_memory_for_small_frames_test() -> Nil {
   let box =
     outbox.new()
     |> outbox.push(outbox.File(handle, offset: 5, length: 20))
-    |> outbox.finish
+    |> outbox.end_input
 
   let #(first, _size, last, rest) = take(box, 12)
 
@@ -59,7 +59,7 @@ pub fn a_file_is_read_into_memory_for_small_frames_test() -> Nil {
   let #(second, _size, last, rest) = take(rest, 12)
 
   assert last
-  assert outbox.size(rest) == 0
+  assert outbox.queued_bytes(rest) == 0
   assert <<first:bits, second:bits>> == expected
 
   file.close(handle)
@@ -73,7 +73,7 @@ pub fn a_file_is_sent_from_disk_for_large_frames_test() -> Nil {
 
   let assert Ok(#(outbox.File(offset: 5, length: 65_536, ..), False, rest)) =
     outbox.take(box, 65_536, file.read)
-  assert outbox.size(rest) == 100_000 - 65_536
+  assert outbox.queued_bytes(rest) == 100_000 - 65_536
 
   file.close(handle)
 }

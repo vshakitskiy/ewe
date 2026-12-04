@@ -12,8 +12,8 @@ import gleam/result
 import logging
 
 pub fn start(
-  respond_to: process.Subject(connection.Message),
-  commands: process.Subject(http2.Command),
+  connection_messages: process.Subject(connection.ConnectionMessage),
+  commands: process.Subject(http2.StreamCommand),
   stream_id: Int,
   request: request.Request(connection.Connection),
   handler: connection.Handler,
@@ -22,64 +22,87 @@ pub fn start(
 
   case rescue.run(fn() { handler.respond(request) }) {
     Ok(response) ->
-      deliver(respond_to, commands, stream_id, response, request.method)
+      dispatch_response(
+        connection_messages,
+        commands,
+        stream_id,
+        response,
+        request.method,
+      )
     Error(details) -> {
       logging.log(logging.Error, "Caught a crash in the handler: " <> details)
       process.send(
-        respond_to,
+        connection_messages,
         connection.Http2Respond(stream_id, handler.on_crash),
       )
     }
   }
 }
 
-fn deliver(
-  respond_to: process.Subject(connection.Message),
-  commands: process.Subject(http2.Command),
+fn dispatch_response(
+  connection_messages: process.Subject(connection.ConnectionMessage),
+  commands: process.Subject(http2.StreamCommand),
   stream_id: Int,
   response: response.Response(connection.Body),
   method: http.Method,
 ) -> Nil {
-  case response.body, has_content(response.status, method) {
+  case response.body, may_send_response_content(response.status, method) {
     _body, False ->
-      process.send(respond_to, connection.Http2Respond(stream_id, response))
-    connection.Websocket(connection.WebsocketMetadata(context:, handler:)), True
+      process.send(
+        connection_messages,
+        connection.Http2Respond(stream_id, response),
+      )
+    connection.Websocket(connection.WebsocketSession(context:, handler:)), True
     -> {
-      let signals = process.new_subject()
-      use writer <- send_headers(commands, stream_id, response, Some(signals))
+      let lifecycle_signals = process.new_subject()
+      use writer <- with_stream_writer(
+        commands,
+        stream_id,
+        response,
+        Some(lifecycle_signals),
+      )
 
-      http2.WebsocketConnection(
+      http2.WebsocketStream(
         writer:,
         context:,
-        body: process.new_subject(),
-        signals:,
+        body_events: process.new_subject(),
+        lifecycle_signals:,
       )
       |> connection.Http2Websocket
       |> handler
       |> exit_with
     }
-    connection.Streaming(connection.StreamingMetadata(handler:)), True -> {
-      use writer <- send_headers(commands, stream_id, response, None)
+    connection.Streaming(connection.StreamHandler(handler:)), True -> {
+      use writer <- with_stream_writer(commands, stream_id, response, None)
       handler(connection.Http2Writer(writer))
     }
-    connection.Sse(connection.SseMetadata(handler:)), True -> {
-      let signals = process.new_subject()
+    connection.Sse(connection.SseHandler(handler:)), True -> {
+      let lifecycle_signals = process.new_subject()
       let response =
         response.Response(..response, headers: event_stream_headers(response))
-      use writer <- send_headers(commands, stream_id, response, Some(signals))
+      use writer <- with_stream_writer(
+        commands,
+        stream_id,
+        response,
+        Some(lifecycle_signals),
+      )
 
-      handler(connection.Http2Sse(http2.SseConnection(writer:, signals:)))
+      handler(connection.Http2Sse(http2.SseStream(writer:, lifecycle_signals:)))
       |> exit_with
     }
     connection.Bytes(_tree), True
     | connection.Text(_text), True
     | connection.Empty, True
     | connection.File(_file), True
-    -> process.send(respond_to, connection.Http2Respond(stream_id, response))
+    ->
+      process.send(
+        connection_messages,
+        connection.Http2Respond(stream_id, response),
+      )
   }
 }
 
-fn has_content(status: Int, method: http.Method) -> Bool {
+fn may_send_response_content(status: Int, method: http.Method) -> Bool {
   method != http.Head
   && status >= 200
   && status <= 599
@@ -90,7 +113,7 @@ fn has_content(status: Int, method: http.Method) -> Bool {
 fn exit_with(outcome: connection.Outcome) -> Nil {
   case outcome {
     connection.Stopped -> Nil
-    connection.StoppedAbnormal(reason) -> abort(reason)
+    connection.StoppedAbnormal(reason) -> exit_worker(reason)
   }
 }
 
@@ -109,17 +132,21 @@ fn event_stream_headers(
   ]
 }
 
-fn send_headers(
-  commands: process.Subject(http2.Command),
+fn with_stream_writer(
+  commands: process.Subject(http2.StreamCommand),
   stream_id: Int,
   response: response.Response(connection.Body),
-  signals: option.Option(process.Subject(http2.StreamSignal)),
-  stream: fn(http2.ResponseWriter) -> Nil,
+  lifecycle_signals: option.Option(process.Subject(http2.StreamLifecycleSignal)),
+  on_writer_ready: fn(http2.ResponseWriter) -> Nil,
 ) -> Nil {
   process.trap_exits(True)
 
   let ack_ref = reference.new()
-  let ack = process.unsafely_create_subject(process.self(), http2.tag(ack_ref))
+  let ack =
+    process.unsafely_create_subject(
+      process.self(),
+      http2.reference_to_subject_tag(ack_ref),
+    )
 
   process.send(
     commands,
@@ -128,13 +155,18 @@ fn send_headers(
       ack:,
       status: response.status,
       headers: response.headers,
-      signals:,
+      lifecycle_signals:,
     ),
   )
 
   case from_ack(http2.receive_reply(ack_ref)) {
     Ok(Nil) ->
-      stream(http2.ResponseWriter(commands:, stream_id:, ack:, ack_ref:))
+      on_writer_ready(http2.ResponseWriter(
+        commands:,
+        stream_id:,
+        ack:,
+        ack_ref:,
+      ))
     Error(_interrupted) -> Nil
   }
 }
@@ -152,18 +184,18 @@ pub fn write_within(
   writer: http2.ResponseWriter,
   data: BitArray,
   end_stream: Bool,
-  timeout: Int,
+  timeout_ms: Int,
 ) -> Result(Nil, http2.Interrupted) {
   queue_write(writer, data, end_stream)
-  from_ack(http2.receive_reply_within(writer.ack_ref, timeout))
+  from_ack(http2.receive_reply_within(writer.ack_ref, timeout_ms))
 }
 
 fn from_ack(
   ack: Result(http2.WriteAck, http2.Interrupted),
 ) -> Result(Nil, http2.Interrupted) {
   case ack {
-    Ok(http2.Written) -> Ok(Nil)
-    Ok(http2.Ended) -> Error(http2.StreamEnded)
+    Ok(http2.Accepted) -> Ok(Nil)
+    Ok(http2.WriteClosed) -> Error(http2.StreamEnded)
     Error(interrupted) -> Error(interrupted)
   }
 }
@@ -208,4 +240,4 @@ pub fn finish_response(
 }
 
 @external(erlang, "ewe_ffi", "exit_self")
-fn abort(reason: String) -> a
+fn exit_worker(reason: String) -> a

@@ -6,7 +6,7 @@ import gleam/int
 import gleam/result
 
 pub opaque type Outbox {
-  Outbox(items: queue.Queue(Piece), size: Int, finished: Bool)
+  Outbox(items: queue.Queue(Piece), queued_bytes: Int, input_ended: Bool)
 }
 
 pub type Piece {
@@ -14,10 +14,10 @@ pub type Piece {
   File(descriptor: connection.FileDescriptor, offset: Int, length: Int)
 }
 
-const file_chunk = 65_536
+const file_read_chunk_bytes = 65_536
 
 pub fn new() -> Outbox {
-  Outbox(items: queue.new(), size: 0, finished: False)
+  Outbox(items: queue.new(), queued_bytes: 0, input_ended: False)
 }
 
 pub fn push(outbox: Outbox, piece: Piece) -> Outbox {
@@ -27,21 +27,21 @@ pub fn push(outbox: Outbox, piece: Piece) -> Outbox {
       Outbox(
         ..outbox,
         items: queue.push(outbox.items, piece),
-        size: outbox.size + size,
+        queued_bytes: outbox.queued_bytes + size,
       )
   }
 }
 
-pub fn finish(outbox: Outbox) -> Outbox {
-  Outbox(..outbox, finished: True)
+pub fn end_input(outbox: Outbox) -> Outbox {
+  Outbox(..outbox, input_ended: True)
 }
 
-pub fn size(outbox: Outbox) -> Int {
-  outbox.size
+pub fn queued_bytes(outbox: Outbox) -> Int {
+  outbox.queued_bytes
 }
 
-pub fn is_finished(outbox: Outbox) -> Bool {
-  outbox.finished
+pub fn is_input_ended(outbox: Outbox) -> Bool {
+  outbox.input_ended
 }
 
 pub fn take(
@@ -50,16 +50,20 @@ pub fn take(
   read: fn(connection.FileDescriptor, Int, Int) -> Result(BitArray, error),
 ) -> Result(#(Piece, Bool, Outbox), error) {
   case queue.pop(outbox.items) {
-    Error(Nil) -> Ok(#(Bytes(bytes_tree.new(), 0), outbox.finished, outbox))
-    Ok(#(File(descriptor:, offset:, length:), items)) if limit >= file_chunk -> {
+    Error(Nil) -> Ok(#(Bytes(bytes_tree.new(), 0), outbox.input_ended, outbox))
+    Ok(#(File(descriptor:, offset:, length:), items))
+      if limit >= file_read_chunk_bytes
+    -> {
       let taken = int.min(length, limit)
-      let items = rest_of_file(items, descriptor, offset, taken, length)
+      let items =
+        requeue_file_remainder(items, descriptor, offset, taken, length)
       Ok(finish_take(outbox, File(descriptor, offset, taken), items))
     }
     Ok(#(File(descriptor:, offset:, length:), items)) -> {
-      let size = int.min(length, file_chunk)
+      let size = int.min(length, file_read_chunk_bytes)
       use bits <- result.try(read(descriptor, offset, size))
-      let items = rest_of_file(items, descriptor, offset, size, length)
+      let items =
+        requeue_file_remainder(items, descriptor, offset, size, length)
 
       Outbox(..outbox, items: queue.push_front(items, bytes(bits)))
       |> take(limit, read)
@@ -72,7 +76,7 @@ pub fn take(
   }
 }
 
-fn rest_of_file(
+fn requeue_file_remainder(
   items: queue.Queue(Piece),
   descriptor: connection.FileDescriptor,
   offset: Int,
@@ -90,8 +94,12 @@ fn finish_take(
   taken: Piece,
   items: queue.Queue(Piece),
 ) -> #(Piece, Bool, Outbox) {
-  let size = outbox.size - piece_size(taken)
-  #(taken, outbox.finished && size == 0, Outbox(..outbox, items:, size:))
+  let queued_bytes = outbox.queued_bytes - piece_size(taken)
+  #(
+    taken,
+    outbox.input_ended && queued_bytes == 0,
+    Outbox(..outbox, items:, queued_bytes:),
+  )
 }
 
 fn gather(
@@ -102,9 +110,9 @@ fn gather(
   items: queue.Queue(Piece),
   limit: Int,
 ) -> #(bytes_tree.BytesTree, Int, queue.Queue(Piece)) {
-  let room = limit - acc_size
+  let room_bytes = limit - acc_size
 
-  case size <= room {
+  case size <= room_bytes {
     True -> {
       let acc = bytes_tree.append_tree(acc, bytes)
       let acc_size = acc_size + size
@@ -116,9 +124,9 @@ fn gather(
       }
     }
     False -> {
-      let assert <<head:bytes-size(room), rest:bits>> =
+      let assert <<head:bytes-size(room_bytes), rest:bits>> =
         bytes_tree.to_bit_array(bytes)
-      let rest = Bytes(bytes_tree.from_bit_array(rest), size - room)
+      let rest = Bytes(bytes_tree.from_bit_array(rest), size - room_bytes)
 
       #(bytes_tree.append(acc, head), limit, queue.push_front(items, rest))
     }

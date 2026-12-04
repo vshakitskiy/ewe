@@ -162,14 +162,14 @@ pub fn response_waits_for_the_stream_window_test() -> Nil {
     |> client.get(1, "/big/25")
   let #(_headers, client) = client.receive(client)
   let #(first, client) = client.receive(client)
-  let assert frame.Data(size: 10, end_stream: False, ..) = first
+  let assert frame.Data(payload_length: 10, end_stream: False, ..) = first
 
   assert client.is_quiet(client)
 
   let #(rest, _client) =
     client.send(client, frame.WindowUpdate(1, 15))
     |> client.receive
-  let assert frame.Data(size: 15, end_stream: True, ..) = rest
+  let assert frame.Data(payload_length: 15, end_stream: True, ..) = rest
   Nil
 }
 
@@ -186,7 +186,7 @@ pub fn response_waits_for_the_connection_window_test() -> Nil {
   let #(rest, _client) =
     client.send(client, frame.WindowUpdate(0, 10_000))
     |> client.receive
-  let assert frame.Data(size: 4465, end_stream: True, ..) = rest
+  let assert frame.Data(payload_length: 4465, end_stream: True, ..) = rest
   Nil
 }
 
@@ -195,8 +195,8 @@ fn drain(client: client.Client, remaining: Int) -> client.Client {
     0 -> client
     _remaining -> {
       let #(received, client) = client.receive(client)
-      let assert frame.Data(size:, ..) = received
-      drain(client, remaining - size)
+      let assert frame.Data(payload_length:, ..) = received
+      drain(client, remaining - payload_length)
     }
   }
 }
@@ -215,7 +215,7 @@ pub fn raised_initial_window_resumes_a_stalled_response_test() -> Nil {
       frame.Settings(ack: False, settings: [frame.InitialWindowSize(30)]),
     )
     |> client.receive
-  let assert frame.Data(size: 20, end_stream: True, ..) = rest
+  let assert frame.Data(payload_length: 20, end_stream: True, ..) = rest
   Nil
 }
 

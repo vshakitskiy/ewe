@@ -144,7 +144,12 @@ pub fn data(
 ) -> Client {
   send(
     client,
-    frame.Data(stream_id:, end_stream:, data:, size: bit_array.byte_size(data)),
+    frame.Data(
+      stream_id:,
+      end_stream:,
+      data:,
+      payload_length: bit_array.byte_size(data),
+    ),
   )
 }
 
@@ -239,8 +244,10 @@ fn collect(
         False, _fields -> collect(client, stream_id, head, body)
       }
     }
-    frame.Data(stream_id: id, end_stream:, data:, size:) if id == stream_id -> {
-      let client = credit(client, stream_id, size)
+    frame.Data(stream_id: id, end_stream:, data:, payload_length:)
+      if id == stream_id
+    -> {
+      let client = credit(client, stream_id, payload_length)
       let body = <<body:bits, data:bits>>
 
       case end_stream, head {

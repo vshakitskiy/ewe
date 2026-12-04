@@ -24,9 +24,9 @@ pub type Options {
     recv_window_low_water_mark: Int,
     recv_window_high_water_mark: Int,
     websocket: Bool,
-    send_buffer_limit: Int,
+    write_ack_threshold_bytes: Int,
     file_read_threshold: Int,
-    body_read_timeout: Int,
+    body_read_timeout_ms: Int,
   )
 }
 
@@ -47,34 +47,34 @@ pub fn default_options() -> Options {
     recv_window_low_water_mark: 65_536,
     recv_window_high_water_mark: 262_144,
     websocket: True,
-    send_buffer_limit: 1_048_576,
+    write_ack_threshold_bytes: 1_048_576,
     file_read_threshold: 1_048_576,
-    body_read_timeout: 10_000,
+    body_read_timeout_ms: 10_000,
   )
 }
 
-pub type Connection {
-  Connection(
-    commands: process.Subject(Command),
+pub type RequestStream {
+  RequestStream(
+    commands: process.Subject(StreamCommand),
     stream_id: Int,
     has_body: Bool,
-    pending: BitArray,
+    pending_body_bytes: BitArray,
     pending_trailers: option.Option(List(#(String, String))),
-    bytes_read: Int,
-    body_read_timeout: Int,
+    body_bytes_received: Int,
+    body_read_timeout_ms: Int,
     peer: tup.Endpoint,
-    protocol: option.Option(String),
+    connect_protocol: option.Option(String),
   )
 }
 
-pub type Command {
+pub type StreamCommand {
   ReadBody(stream_id: Int, reply_to: process.Subject(BodyEvent))
   WriteHeaders(
     stream_id: Int,
     ack: process.Subject(WriteAck),
     status: Int,
     headers: List(#(String, String)),
-    signals: option.Option(process.Subject(StreamSignal)),
+    lifecycle_signals: option.Option(process.Subject(StreamLifecycleSignal)),
   )
   WriteData(
     stream_id: Int,
@@ -84,7 +84,7 @@ pub type Command {
   )
 }
 
-pub type StreamSignal {
+pub type StreamLifecycleSignal {
   Draining
 }
 
@@ -95,29 +95,32 @@ pub type BodyEvent {
 }
 
 pub type WriteAck {
-  Written
-  Ended
+  Accepted
+  WriteClosed
 }
 
 pub type ResponseWriter {
   ResponseWriter(
-    commands: process.Subject(Command),
+    commands: process.Subject(StreamCommand),
     stream_id: Int,
     ack: process.Subject(WriteAck),
     ack_ref: reference.Reference,
   )
 }
 
-pub type SseConnection {
-  SseConnection(writer: ResponseWriter, signals: process.Subject(StreamSignal))
+pub type SseStream {
+  SseStream(
+    writer: ResponseWriter,
+    lifecycle_signals: process.Subject(StreamLifecycleSignal),
+  )
 }
 
-pub type WebsocketConnection {
-  WebsocketConnection(
+pub type WebsocketStream {
+  WebsocketStream(
     writer: ResponseWriter,
     context: websocks.Context,
-    body: process.Subject(BodyEvent),
-    signals: process.Subject(StreamSignal),
+    body_events: process.Subject(BodyEvent),
+    lifecycle_signals: process.Subject(StreamLifecycleSignal),
   )
 }
 
@@ -138,16 +141,20 @@ pub fn interrupted_to_string(interrupted: Interrupted) -> String {
 }
 
 @external(erlang, "ewe_ffi", "recv_or_exit")
-pub fn receive_reply(tag: reference.Reference) -> Result(message, Interrupted)
+pub fn receive_reply(
+  reference_to_subject_tag: reference.Reference,
+) -> Result(message, Interrupted)
 
 @external(erlang, "ewe_ffi", "recv_or_exit")
 pub fn receive_reply_within(
-  tag: reference.Reference,
-  timeout: Int,
+  reference_to_subject_tag: reference.Reference,
+  timeout_ms: Int,
 ) -> Result(message, Interrupted)
 
 @external(erlang, "ewe_ffi", "identity")
-pub fn tag(reference: reference.Reference) -> dynamic.Dynamic
+pub fn reference_to_subject_tag(
+  reference: reference.Reference,
+) -> dynamic.Dynamic
 
 @external(erlang, "ewe_ffi", "is_shutdown")
 pub fn is_shutdown(reason: dynamic.Dynamic) -> Bool
@@ -158,98 +165,109 @@ pub type BodyError {
 }
 
 pub fn read_body(
-  connection: Connection,
+  stream: RequestStream,
   limit: Int,
 ) -> Result(#(BitArray, List(#(String, String))), BodyError) {
-  case connection.has_body {
+  case stream.has_body {
     False -> Ok(#(<<>>, []))
-    True -> read_all(connection, limit, bytes_tree.new())
+    True -> read_all(stream, limit, bytes_tree.new())
   }
 }
 
 fn read_all(
-  connection: Connection,
+  stream: RequestStream,
   limit: Int,
   acc: bytes_tree.BytesTree,
 ) -> Result(#(BitArray, List(#(String, String))), BodyError) {
-  case next_chunk(connection) {
+  case next_chunk(stream) {
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(#(bytes_tree.to_bit_array(acc), trailers))
-    Ok(Chunk(data, connection)) ->
-      case connection.bytes_read > limit {
+    Ok(Chunk(data, stream)) ->
+      case stream.body_bytes_received > limit {
         True -> Error(BodyTooLarge)
-        False -> read_all(connection, limit, bytes_tree.append(acc, data))
+        False -> read_all(stream, limit, bytes_tree.append(acc, data))
       }
   }
 }
 
-pub type ReadEvent {
-  Chunk(data: BitArray, connection: Connection)
+pub type BodyReadEvent {
+  Chunk(data: BitArray, stream: RequestStream)
   Done(trailers: List(#(String, String)))
 }
 
 pub fn read_body_chunk(
-  connection: Connection,
+  stream: RequestStream,
   max_chunk_bytes max_chunk_bytes: Int,
   limit limit: Int,
-) -> Result(ReadEvent, BodyError) {
-  case next_chunk(connection) {
+) -> Result(BodyReadEvent, BodyError) {
+  case next_chunk(stream) {
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(Done(trailers))
-    Ok(Chunk(data, connection)) ->
-      case connection.bytes_read > limit {
+    Ok(Chunk(data, stream)) ->
+      case stream.body_bytes_received > limit {
         True -> Error(BodyTooLarge)
-        False -> Ok(split(connection, data, max_chunk_bytes))
+        False -> Ok(split(stream, data, max_chunk_bytes))
       }
   }
 }
 
 fn split(
-  connection: Connection,
+  stream: RequestStream,
   data: BitArray,
   max_chunk_bytes: Int,
-) -> ReadEvent {
+) -> BodyReadEvent {
   case data {
-    <<chunk:bytes-size(max_chunk_bytes), pending:bits>> ->
-      Chunk(chunk, Connection(..connection, pending:))
-    _data -> Chunk(data, Connection(..connection, pending: <<>>))
+    <<chunk:bytes-size(max_chunk_bytes), pending_body_bytes:bits>> ->
+      Chunk(chunk, RequestStream(..stream, pending_body_bytes:))
+    _data -> Chunk(data, RequestStream(..stream, pending_body_bytes: <<>>))
   }
 }
 
-fn next_chunk(connection: Connection) -> Result(ReadEvent, BodyError) {
-  case connection.has_body, connection.pending, connection.pending_trailers {
+fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
+  case stream.has_body, stream.pending_body_bytes, stream.pending_trailers {
     False, _pending, _trailers -> Ok(Done([]))
     True, <<>>, option.Some(trailers) -> Ok(Done(trailers))
-    True, <<>>, option.None -> pull(connection)
-    True, pending, _trailers ->
-      Ok(Chunk(pending, Connection(..connection, pending: <<>>)))
+    True, <<>>, option.None -> pull(stream)
+    True, pending_body_bytes, _trailers ->
+      Ok(Chunk(
+        pending_body_bytes,
+        RequestStream(..stream, pending_body_bytes: <<>>),
+      ))
   }
 }
 
-fn pull(connection: Connection) -> Result(ReadEvent, BodyError) {
+fn pull(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
   let reply_ref = reference.new()
-  let reply_to = process.unsafely_create_subject(process.self(), tag(reply_ref))
+  let reply_to =
+    process.unsafely_create_subject(
+      process.self(),
+      reference_to_subject_tag(reply_ref),
+    )
 
-  process.send(connection.commands, ReadBody(connection.stream_id, reply_to))
+  process.send(stream.commands, ReadBody(stream.stream_id, reply_to))
 
-  case receive_reply_within(reply_ref, connection.body_read_timeout) {
+  case receive_reply_within(reply_ref, stream.body_read_timeout_ms) {
     Error(_interrupted) -> Error(InvalidBody)
     Ok(DoneEvent(trailers)) -> Ok(Done(trailers))
-    Ok(ChunkEvent(data)) -> Ok(Chunk(data, count_read(connection, data)))
+    Ok(ChunkEvent(data)) ->
+      Ok(Chunk(data, count_received_body_bytes(stream, data)))
     Ok(LastChunkEvent(data, trailers)) ->
       Ok(Chunk(
         data,
-        Connection(
-          ..count_read(connection, data),
+        RequestStream(
+          ..count_received_body_bytes(stream, data),
           pending_trailers: option.Some(trailers),
         ),
       ))
   }
 }
 
-fn count_read(connection: Connection, data: BitArray) -> Connection {
-  Connection(
-    ..connection,
-    bytes_read: connection.bytes_read + bit_array.byte_size(data),
+fn count_received_body_bytes(
+  stream: RequestStream,
+  data: BitArray,
+) -> RequestStream {
+  RequestStream(
+    ..stream,
+    body_bytes_received: stream.body_bytes_received + bit_array.byte_size(data),
   )
 }

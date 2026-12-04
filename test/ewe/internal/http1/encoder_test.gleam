@@ -15,7 +15,7 @@ fn encode(
   status: Int,
   headers: List(#(String, String)),
   body: connection.Body,
-) -> #(String, encoder.Remainder) {
+) -> #(String, encoder.ResponseBodyPlan) {
   let response = response.Response(status:, headers:, body:)
   let assert Ok(#(encoded, _date_cache)) =
     encoder.encode_response(
@@ -30,7 +30,7 @@ fn encode(
     bytes_tree.to_bit_array(encoded.head)
     |> bit_array.to_string
 
-  #(text, encoded.remainder)
+  #(text, encoded.body_plan)
 }
 
 // Response heads and body policy
@@ -65,18 +65,18 @@ pub fn date_is_the_current_time_test() -> Nil {
 }
 
 pub fn no_content_carries_no_framing_or_body_test() -> Nil {
-  let #(head, remainder) = encode(204, [], connection.Text("hi"))
+  let #(head, body_plan) = encode(204, [], connection.Text("hi"))
 
   assert !string.contains(head, "\r\ncontent-length:")
     as "A 204 response must omit Content-Length."
-  assert remainder == encoder.NoRemainder
+  assert body_plan == encoder.NoBody
 }
 
 pub fn not_modified_carries_no_body_test() -> Nil {
-  let #(head, remainder) = encode(304, [], connection.Text("hi"))
+  let #(head, body_plan) = encode(304, [], connection.Text("hi"))
 
   assert !string.contains(head, "\r\ncontent-length:")
-  assert remainder == encoder.NoRemainder
+  assert body_plan == encoder.NoBody
 }
 
 fn encode_status(status: Int) -> Result(Nil, encoder.EncodeError) {
@@ -103,7 +103,10 @@ pub fn response_status_outside_the_valid_range_is_rejected_test() -> Nil {
 // Stream framing
 
 fn frame(chunk: BitArray) -> BitArray {
-  encoder.frame(bytes_tree.from_bit_array(chunk), http1.ChunkedStream)
+  encoder.frame_stream_chunk(
+    bytes_tree.from_bit_array(chunk),
+    http1.ChunkedStream,
+  )
   |> bytes_tree.to_bit_array
 }
 
@@ -123,10 +126,10 @@ pub fn stream_framing_preserves_segmented_chunks_test() -> Nil {
     fn(chunk) {
       let #(tree, plain, chunked) = chunk
       let close_delimited =
-        encoder.frame(tree, http1.CloseDelimitedStream)
+        encoder.frame_stream_chunk(tree, http1.CloseDelimitedStream)
         |> bytes_tree.to_bit_array
       let chunk_framed =
-        encoder.frame(tree, http1.ChunkedStream)
+        encoder.frame_stream_chunk(tree, http1.ChunkedStream)
         |> bytes_tree.to_bit_array
 
       assert close_delimited == plain
