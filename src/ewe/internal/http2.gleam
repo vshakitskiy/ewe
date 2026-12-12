@@ -2,6 +2,7 @@ import alpacki
 import ewe/internal/connection
 import ewe/internal/field
 import ewe/internal/file
+import ewe/internal/http2/children
 import ewe/internal/http2/connection as http2
 import ewe/internal/http2/frame
 import ewe/internal/http2/outbox
@@ -26,13 +27,14 @@ import tup/socket
 
 pub type Next {
   Continue(State)
-  Close
+  Close(State)
 }
 
 pub opaque type State {
   State(
     phase: ReceivePhase,
     shutdown: ShutdownState,
+    shutdown_deadline: option.Option(Int),
     buffer: BitArray,
     output: List(OutputOperation),
     queued_wire_bytes: Int,
@@ -45,7 +47,7 @@ pub opaque type State {
     decoder_table_size_limit: Int,
     encoder: alpacki.DynamicTable,
     streams: dict.Dict(Int, Stream),
-    workers: dict.Dict(process.Pid, Int),
+    workers: children.Children,
     ready_stream_ids: queue.Queue(Int),
     resuming: Bool,
     reset_streams: List(Int),
@@ -147,8 +149,6 @@ const max_stream_id = 2_147_483_647
 
 const recent_reset_limit = 100
 
-const worker_grace_ms = 5000
-
 const data_frame_budget_bytes = 1_048_576
 
 const write_batch_threshold_bytes = 262_144
@@ -174,6 +174,7 @@ pub fn start(
     State(
       phase: AwaitingSettings,
       shutdown: Serving,
+      shutdown_deadline: None,
       buffer: <<>>,
       output: [],
       queued_wire_bytes: 0,
@@ -186,7 +187,7 @@ pub fn start(
       decoder_table_size_limit: frame.default_header_table_size,
       encoder: alpacki.new_dynamic(frame.default_header_table_size),
       streams: dict.new(),
-      workers: dict.new(),
+      workers: children.new(),
       ready_stream_ids: queue.new(),
       resuming: False,
       reset_streams: [],
@@ -256,6 +257,10 @@ pub fn handle_message(
 ) -> Next {
   let result = case message {
     tup.Incoming(bytes) -> receive_bytes(state, bytes)
+    tup.User(connection.Http2SupervisorCall(call)) -> {
+      children.handle_supervisor_call(state.workers, call)
+      Ok(state)
+    }
     tup.User(connection.Http2Command(command)) ->
       Ok(handle_command(state, command))
     tup.User(connection.Http2Respond(stream_id:, response:)) ->
@@ -264,7 +269,10 @@ pub fn handle_message(
     tup.User(connection.Http2HandshakeTimeout) -> handshake_timeout(state)
     tup.User(connection.Http2ResumeOutput) ->
       Ok(State(..state, resuming: False))
-    tup.User(connection.Http2KillWorker(pid)) -> Ok(kill_worker(state, pid))
+    tup.User(connection.Http2KillWorker(pid, stream_id)) -> {
+      children.kill_if_stopping(state.workers, pid, stream_id)
+      Ok(state)
+    }
     tup.User(connection.Http2IdleTimeout) -> idle_timeout(state)
     tup.User(connection.IdleTimeout) -> Ok(state)
     tup.User(connection.Http2DrainTimeout) -> Error(StopWithoutGoaway(state))
@@ -291,8 +299,8 @@ fn apply_connection_result(
         False ->
           case flush_output(state, connection) {
             Ok(state) if !finished -> Continue(state)
-            Ok(state) -> stop_connection(state)
-            Error(Nil) -> stop_connection(state)
+            Ok(state) -> Close(state)
+            Error(Nil) -> Close(state)
           }
       }
     }
@@ -308,10 +316,10 @@ fn apply_connection_result(
         |> queue_wire_bytes(state, _)
 
       let _written = flush_output(state, connection)
-      stop_connection(state)
+      Close(state)
     }
 
-    Error(StopWithoutGoaway(state:)) -> stop_connection(state)
+    Error(StopWithoutGoaway(state:)) -> Close(state)
   }
 }
 
@@ -330,6 +338,9 @@ fn process_frames(state: State) -> Result(State, ConnectionStop) {
         Ok(state) -> process_frames(state)
         Error(stop) -> Error(stop)
       }
+
+    frame.StreamError(..) if state.phase != AwaitingFrame ->
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
 
     frame.StreamError(stream_id:, error:, rest:) ->
       case stream_error(State(..state, buffer: rest), stream_id, error) {
@@ -769,7 +780,8 @@ fn admit_stream(
     Draining(goaway_last_stream_id:), _limit ->
       stream_id > goaway_last_stream_id
     _shutdown, Some(limit) ->
-      dict.size(state.streams) >= limit || dict.size(state.workers) >= limit
+      dict.size(state.streams) >= limit
+      || children.count(state.workers) >= limit
     _shutdown, None -> False
   }
 
@@ -836,7 +848,7 @@ fn start_request(
         State(
           ..state,
           streams: dict.insert(state.streams, stream_id, stream),
-          workers: dict.insert(state.workers, pid, stream_id),
+          workers: children.register(state.workers, pid, stream_id),
         ),
       )
     }
@@ -1173,21 +1185,12 @@ fn count_reset(state: State, stream: Stream) -> Result(State, ConnectionStop) {
 }
 
 fn remove_stream(state: State, stream_id: Int, stream: Stream) -> State {
-  case stream.worker {
-    Some(pid) -> {
-      process.send_abnormal_exit(pid, "stream_reset")
-      process.send_after(
-        state.connection_messages,
-        worker_grace_ms,
-        connection.Http2KillWorker(pid),
-      )
-      Nil
-    }
-
-    None -> Nil
+  let workers = case stream.worker {
+    Some(pid) -> children.reset(state.workers, pid, state.connection_messages)
+    None -> state.workers
   }
 
-  State(..state, streams: dict.delete(state.streams, stream_id))
+  State(..state, workers:, streams: dict.delete(state.streams, stream_id))
   |> queue_file_closes(stream.files)
 }
 
@@ -1577,11 +1580,11 @@ fn handle_exit(
 }
 
 fn worker_exited(state: State, pid: process.Pid) -> State {
-  case dict.get(state.workers, pid) {
+  case children.exited(state.workers, pid) {
     Error(Nil) -> state
 
-    Ok(stream_id) -> {
-      let state = State(..state, workers: dict.delete(state.workers, pid))
+    Ok(#(workers, stream_id)) -> {
+      let state = State(..state, workers:)
 
       case dict.get(state.streams, stream_id) {
         Ok(Stream(worker: Some(worker), ..) as stream) if worker == pid -> {
@@ -1620,14 +1623,6 @@ fn abort_stream(
 ) -> State {
   State(..state, streams: dict.insert(state.streams, stream_id, stream))
   |> reset_stream(stream_id, error)
-}
-
-fn kill_worker(state: State, pid: process.Pid) -> State {
-  case dict.has_key(state.workers, pid) {
-    True -> process.kill(pid)
-    False -> Nil
-  }
-  state
 }
 
 fn schedule_stream_if_sendable(
@@ -2047,11 +2042,26 @@ fn flush_output(
   |> result.replace(State(..state, output: [], queued_wire_bytes: 0))
 }
 
-fn begin_shutdown(state: State) -> State {
-  case state.shutdown {
-    AwaitingShutdownPingAck | Draining(..) -> state
+fn shutdown_reserve_ms(timeout_ms: Int) -> Int {
+  timeout_ms / 10
+}
 
-    Serving -> {
+fn begin_shutdown(state: State) -> State {
+  case state.shutdown_deadline {
+    Some(_deadline) -> state
+    None -> {
+      let timeout = state.options.shutdown_timeout_ms
+      let reserve = shutdown_reserve_ms(timeout)
+      let drain_timeout = timeout - reserve
+      let parent_margin = reserve / 2
+      let deadline = monotonic_ms() + timeout - parent_margin
+
+      process.send_after(
+        state.connection_messages,
+        drain_timeout,
+        connection.Http2DrainTimeout,
+      )
+
       dict.each(state.streams, fn(_stream_id, stream) {
         case stream.lifecycle_signals {
           Some(lifecycle_signals) ->
@@ -2060,33 +2070,35 @@ fn begin_shutdown(state: State) -> State {
         }
       })
 
-      process.send_after(
-        state.connection_messages,
-        state.options.drain_timeout_ms,
-        connection.Http2DrainTimeout,
-      )
-
-      let goaway =
-        frame.encode(
-          frame.Goaway(
-            last_stream_id: max_stream_id,
-            error: frame.NoError,
-            debug: <<>>,
-          ),
-        )
-      let ping = frame.encode(frame.Ping(ack: False, data: shutdown_ping))
-
-      State(..state, shutdown: AwaitingShutdownPingAck)
-      |> queue_wire_bytes(goaway)
-      |> queue_wire_bytes(ping)
+      let state = State(..state, shutdown_deadline: Some(deadline))
+      case state.shutdown {
+        Serving -> initiate_goaway(state)
+        AwaitingShutdownPingAck | Draining(..) -> state
+      }
     }
   }
+}
+
+fn initiate_goaway(state: State) -> State {
+  let goaway =
+    frame.encode(
+      frame.Goaway(
+        last_stream_id: max_stream_id,
+        error: frame.NoError,
+        debug: <<>>,
+      ),
+    )
+  let ping = frame.encode(frame.Ping(ack: False, data: shutdown_ping))
+
+  State(..state, shutdown: AwaitingShutdownPingAck)
+  |> queue_wire_bytes(goaway)
+  |> queue_wire_bytes(ping)
 }
 
 fn idle_timeout(state: State) -> Result(State, ConnectionStop) {
   let idle_for = monotonic_ms() - state.last_activity
   let timeout = state.options.idle_timeout_ms
-  let quiet = dict.is_empty(state.streams) && dict.is_empty(state.workers)
+  let quiet = dict.is_empty(state.streams) && children.count(state.workers) == 0
 
   case quiet && idle_for >= timeout {
     True -> Error(SendGoawayAndStop(state, frame.NoError))
@@ -2106,14 +2118,20 @@ fn idle_timeout(state: State) -> Result(State, ConnectionStop) {
   }
 }
 
-fn stop_connection(state: State) -> Next {
-  stop_workers(state)
-  Close
-}
-
 pub fn stop_workers(state: State) -> Nil {
-  use pid, _stream_id <- dict.each(state.workers)
-  process.send_abnormal_exit(pid, "connection_closed")
+  case children.count(state.workers) {
+    0 -> Nil
+    _count -> {
+      let deadline = case state.shutdown_deadline {
+        Some(deadline) -> deadline
+        None -> {
+          let grace = shutdown_reserve_ms(state.options.shutdown_timeout_ms) / 2
+          monotonic_ms() + grace
+        }
+      }
+      children.terminate(state.workers, state.connection_messages, deadline)
+    }
+  }
 }
 
 @external(erlang, "ewe_ffi", "message_queue_length")

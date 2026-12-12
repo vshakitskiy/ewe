@@ -26,6 +26,7 @@
 
     % HTTP/2 stream and connection handling
     is_shutdown/1,
+    reply_to_supervisor_call/3,
     recv_or_exit/1,
     recv_or_exit/2,
 
@@ -210,6 +211,24 @@ queue_pop(Queue) ->
 
 % HTTP/2 stream and connection handling
 
+reply_to_supervisor_call({'$gen_call', {Pid, _Tag} = From, Request}, Count, Workers)
+    when is_pid(Pid) ->
+  Reply = case Request of
+    which_children ->
+      [{undefined, Worker, worker, [ewe@internal@http2@worker]}
+       || Worker <- Workers()];
+    count_children ->
+      [{specs, 1}, {active, Count}, {supervisors, 0}, {workers, Count}];
+    {start_child, _Spec} ->
+      {error, start_child_disabled};
+    _Other ->
+      {error, not_found}
+  end,
+  gen_server:reply(From, Reply),
+  nil;
+reply_to_supervisor_call(_Malformed, _Count, _Workers) ->
+  nil.
+
 %% Recognizes the shutdown exit reason.
 is_shutdown(shutdown) ->
   true;
@@ -226,8 +245,8 @@ recv_or_exit(Ref) ->
 %% An intercepted exit is returned to its mailbox for shutdown handling.
 %%
 %%     {ok, Message}
-%%     {error, stream_reset}
-%%     {error, connection_closed}
+%%     {error, ewe_stream_reset}
+%%     {error, ewe_connection_closed}
 %%     {error, timed_out}
 recv_or_exit(Ref, Timeout) ->
   {ok, Connection} = parent_pid(),
@@ -242,10 +261,10 @@ recv_or_exit(Ref, Timeout) ->
   end.
 
 %% Converts a connection exit reason into an error for the waiting stream.
-classify_exit(<<"stream_reset">>) ->
-  stream_reset;
+classify_exit(ewe_stream_reset) ->
+  ewe_stream_reset;
 classify_exit(_Reason) ->
-  connection_closed.
+  ewe_connection_closed.
 
 % Socket events
 

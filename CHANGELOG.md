@@ -8,6 +8,10 @@
 - Refactor the HTTP/1 parser.
 - Perform variables, functoions and types renaming accross the whole internal
   codebase.
+- Have each HTTP/2 connection supervise its stream workers and stop
+  unresponsive workers when it closes.
+- Fix HTTP/2 shutdown skipping the drain timeout and leaving SSE and WebSocket
+  sessions open after a client `GOAWAY`.
 
 ## v9.0.0 - 30.09.2026
 

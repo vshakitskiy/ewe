@@ -1,6 +1,7 @@
 import ewe/internal/http1/connection as http1
 import ewe/internal/http2/connection as http2
 import gleam/bytes_tree
+import gleam/dynamic
 import gleam/erlang/process
 import gleam/http/request
 import gleam/http/response
@@ -85,12 +86,13 @@ pub type ConnectionMessage {
   IdleTimeout
   Http2HandshakeTimeout
   Http2IdleTimeout
+  Http2SupervisorCall(dynamic.Dynamic)
   Http2Command(http2.StreamCommand)
   Http2Respond(stream_id: Int, response: response.Response(Body))
   Http2Exit(process.ExitMessage)
   Http2DrainTimeout
   Http2ResumeOutput
-  Http2KillWorker(pid: process.Pid)
+  Http2KillWorker(pid: process.Pid, stream_id: Int)
 }
 
 pub type Exit {

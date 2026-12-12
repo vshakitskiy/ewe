@@ -20,7 +20,7 @@ packages = [
   { name = "logging", version = "1.5.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "logging", source = "hex", outer_checksum = "BC5F18CE5DD9686100229FE5409BDC3DD5C46D5A7DF2F804AD2D8F0DD6C5060E" },
   { name = "relay_supervisor", version = "1.0.0-rc1", build_tools = ["gleam"], requirements = ["gleam_erlang", "gleam_otp", "gleam_stdlib"], otp_app = "relay_supervisor", source = "hex", outer_checksum = "7FECD85FB4E2A5EF221C7CD049F818763D57E09ECEB82122D9D88A9C7230BF9A" },
   { name = "splitter", version = "1.3.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "splitter", source = "hex", outer_checksum = "8F1485306E0D59168A39E12ED8844F9F616EC59C3C63AFCFDAE04DBD68690CBC" },
-  { name = "tup", version = "1.0.0", build_tools = ["gleam"], requirements = ["exception", "gleam_erlang", "gleam_otp", "gleam_stdlib", "logging", "relay_supervisor"], otp_app = "tup", source = "hex", outer_checksum = "07E91C56E2845582BCB4025C3BB90D933E78689CCCD25AD9D910303505020EDA" },
+  { name = "tup", version = "1.1.0", build_tools = ["gleam"], requirements = ["exception", "gleam_erlang", "gleam_otp", "gleam_stdlib", "logging", "relay_supervisor"], otp_app = "tup", source = "hex", outer_checksum = "4D0B92A26A800F6B795E9529D3DAA6C0C0726A03ABBDE4F7B9FFE878EE8D1829" },
   { name = "websocks", version = "4.0.1", build_tools = ["gleam"], requirements = ["gleam_crypto", "gleam_erlang", "gleam_stdlib"], otp_app = "websocks", source = "hex", outer_checksum = "89B0C31A032CBE28D4C5FB5CC25A8A690669FEBA501C63F99A4E8F5748750B2A" },
 ]
 
@@ -34,5 +34,5 @@ gleam_stdlib = { version = ">= 1.0.0 and < 2.0.0" }
 gleeunit = { version = ">= 1.0.0 and < 2.0.0" }
 gnomon = { version = ">= 1.0.1 and < 2.0.0" }
 logging = { version = ">= 1.3.0 and < 2.0.0" }
-tup = { version = ">= 1.0.0 and < 2.0.0" }
+tup = { version = ">= 1.1.0 and < 2.0.0" }
 websocks = { version = ">= 4.0.1 and < 5.0.0" }

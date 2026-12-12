@@ -1,10 +1,12 @@
 import alpacki
 import ewe
+import ewe/internal/connection
 import ewe/internal/http2
 import ewe/internal/http2/client
 import ewe/internal/http2/frame
 import gleam/bit_array
 import gleam/bytes_tree
+import gleam/dynamic
 import gleam/erlang/process
 import gleam/http
 import gleam/http/request
@@ -12,6 +14,7 @@ import gleam/http/response
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/actor
 import gleam/result
 import gleam/string
 
@@ -84,6 +87,28 @@ pub fn frame_before_client_settings_is_protocol_error_test() -> Nil {
   |> client.connect
   |> client.get(1, "/hello")
   |> expect_goaway(frame.ProtocolError)
+}
+
+const empty_priority = frame.Unknown(stream_id: 1, frame_type: 0x2)
+
+pub fn malformed_priority_before_client_settings_is_protocol_error_test() -> Nil {
+  client.serve(app)
+  |> client.connect
+  |> client.send(empty_priority)
+  |> expect_goaway(frame.ProtocolError)
+}
+
+pub fn malformed_priority_resets_only_the_affected_stream_test() -> Nil {
+  let #(received, client) =
+    connect_test_client()
+    |> client.get(1, "/hang")
+    |> client.send(empty_priority)
+    |> expect_reset(1, frame.FrameSizeError)
+    |> client.get(3, "/hello")
+    |> client.response(3)
+
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
 }
 
 pub fn missing_client_settings_times_out_as_protocol_error_test() -> Nil {
@@ -299,6 +324,123 @@ pub fn streams_beyond_the_limit_are_refused_test() -> Nil {
   Nil
 }
 
+@external(erlang, "ewe_test_ffi", "stream_workers")
+fn stream_workers(owner: process.Pid) -> List(process.Pid)
+
+type WorkerCounts {
+  WorkerCounts(specs: Int, active: Int, supervisors: Int, workers: Int)
+}
+
+@external(erlang, "ewe_test_ffi", "worker_counts")
+fn worker_counts(owner: process.Pid) -> WorkerCounts
+
+type SupervisorCall {
+  StartChild
+  TerminateChild(process.Pid)
+  RestartChild(process.Pid)
+  DeleteChild(process.Pid)
+  Unsupported
+}
+
+type SupervisorError {
+  StartChildDisabled
+  NotFound
+}
+
+@external(erlang, "ewe_test_ffi", "supervisor_call")
+fn supervisor_call(
+  owner: process.Pid,
+  call: SupervisorCall,
+) -> Result(dynamic.Dynamic, SupervisorError)
+
+@external(erlang, "ewe_test_ffi", "send_malformed_call")
+fn send_malformed_call(owner: process.Pid) -> Nil
+
+@external(erlang, "sys", "get_state")
+fn system_state(owner: process.Pid, timeout: Int) -> dynamic.Dynamic
+
+fn connect_with_running_worker() -> #(client.Client, process.Pid, process.Pid) {
+  let started = process.new_subject()
+  let handler = fn(req: request.Request(ewe.Connection)) {
+    let assert Ok(owner) = connection.parent_pid()
+    process.send(started, #(owner, process.self()))
+    app(req)
+  }
+  let client =
+    client.serve(handler) |> client.handshake([]) |> client.get(1, "/hang")
+  let assert Ok(#(owner, worker)) = process.receive(started, 1000)
+
+  #(client, owner, worker)
+}
+
+pub fn supervisor_rejects_external_worker_management_test() -> Nil {
+  let #(client, owner, worker) = connect_with_running_worker()
+  assert supervisor_call(owner, StartChild) == Error(StartChildDisabled)
+  assert supervisor_call(owner, TerminateChild(worker)) == Error(NotFound)
+  assert supervisor_call(owner, RestartChild(worker)) == Error(NotFound)
+  assert supervisor_call(owner, DeleteChild(worker)) == Error(NotFound)
+  assert supervisor_call(owner, Unsupported) == Error(NotFound)
+  assert stream_workers(owner) == [worker]
+  client.close(client)
+}
+
+pub fn malformed_supervisor_call_preserves_system_and_http_requests_test() -> Nil {
+  let #(client, owner, _worker) = connect_with_running_worker()
+  send_malformed_call(owner)
+  let _state = system_state(owner, 1000)
+  let #(received, client) =
+    client.get(client, 3, "/hello") |> client.response(3)
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
+}
+
+pub fn supervisor_tracks_workers_until_exit_test() -> Nil {
+  let started = process.new_subject()
+  let stopping = process.new_subject()
+  let handler = fn(req: request.Request(ewe.Connection)) {
+    case req.path {
+      "/hang" -> {
+        process.trap_exits(True)
+        let assert Ok(owner) = connection.parent_pid()
+        let release = process.new_subject()
+        process.send(started, #(owner, process.self(), release))
+        let exits =
+          process.new_selector()
+          |> process.select_trapped_exits(fn(exit) { exit })
+        let assert Ok(process.ExitMessage(pid:, ..)) =
+          process.selector_receive(exits, 2000)
+        assert pid == owner
+        process.send(stopping, Nil)
+        let assert Ok(Nil) = process.receive(release, 2000)
+        text(200, "")
+      }
+      _path -> app(req)
+    }
+  }
+
+  let client =
+    client.serve(handler) |> client.handshake([]) |> client.get(1, "/hang")
+  let assert Ok(#(owner, worker, release)) = process.receive(started, 1000)
+  assert stream_workers(owner) == [worker]
+  assert worker_counts(owner)
+    == WorkerCounts(specs: 1, active: 1, supervisors: 0, workers: 1)
+
+  let client = client.send(client, frame.RstStream(1, frame.Cancel))
+  let assert Ok(Nil) = process.receive(stopping, 1000)
+  assert stream_workers(owner) == [worker]
+  assert worker_counts(owner)
+    == WorkerCounts(specs: 1, active: 1, supervisors: 0, workers: 1)
+
+  process.send(release, Nil)
+  assert client.wait_until(fn() { stream_workers(owner) == [] }, 100)
+  assert worker_counts(owner)
+    == WorkerCounts(specs: 1, active: 0, supervisors: 0, workers: 0)
+  let #(received, client) =
+    client.get(client, 3, "/hello") |> client.response(3)
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
+}
+
 pub fn handlers_still_stopping_count_toward_the_limit_test() -> Nil {
   let parent = process.new_subject()
   let handler = fn(req: request.Request(ewe.Connection)) {
@@ -327,6 +469,25 @@ pub fn handlers_still_stopping_count_toward_the_limit_test() -> Nil {
     |> expect_reset(3, frame.RefusedStream)
 
   process.send(release, Nil)
+}
+
+pub fn priority_interrupting_field_block_is_protocol_error_test() -> Nil {
+  expect_interrupted_field_block(frame.Priority(1, 0))
+}
+
+pub fn malformed_priority_interrupting_field_block_is_protocol_error_test() -> Nil {
+  expect_interrupted_field_block(empty_priority)
+}
+
+fn expect_interrupted_field_block(interrupt: frame.Frame) -> Nil {
+  let #(received, client) =
+    connect_test_client()
+    |> client.send(frame.Headers(1, True, False, None, <<>>))
+    |> client.send(interrupt)
+    |> client.receive
+
+  let assert frame.Goaway(error: frame.ProtocolError, ..) = received
+  assert client.is_closed(client)
 }
 
 pub fn continuation_limit_is_exact_test() -> Nil {
@@ -646,6 +807,163 @@ pub fn closing_the_socket_stops_a_running_handler_test() -> Nil {
   client.close(client)
 
   assert client.wait_until(fn() { !process.is_alive(pid) }, 50)
+}
+
+fn monitor_exit(pid: process.Pid) -> process.Selector(process.ExitReason) {
+  process.new_selector()
+  |> process.select_specific_monitor(process.monitor(pid), fn(down) {
+    let assert process.ProcessDown(reason:, ..) = down
+    reason
+  })
+}
+
+pub fn disconnect_waits_for_sse_cleanup_test() -> Nil {
+  let started = process.new_subject()
+  let cleanup_started = process.new_subject()
+  let handler = fn(_req: request.Request(ewe.Connection)) {
+    ewe.sse(
+      response.new(200),
+      on_init: fn(_conn, selector) {
+        let assert Ok(owner) = connection.parent_pid()
+        process.send(started, #(owner, process.self()))
+        #(Nil, selector)
+      },
+      handler: fn(_conn, _state, _message) { ewe.continue(Nil) },
+      on_close: fn(_state) {
+        let release = process.new_subject()
+        process.send(cleanup_started, release)
+        let assert Ok(Nil) = process.receive(release, 1000)
+        Nil
+      },
+    )
+  }
+  let client =
+    client.serve(handler) |> client.handshake([]) |> client.get(1, "/")
+  let assert Ok(#(owner, worker)) = process.receive(started, 1000)
+  let owner_exit = monitor_exit(owner)
+  let worker_exit = monitor_exit(worker)
+
+  client.close(client)
+  let assert Ok(release) = process.receive(cleanup_started, 1000)
+  assert process.selector_receive(owner_exit, 50) == Error(Nil)
+  process.send(release, Nil)
+  assert process.selector_receive(worker_exit, 1000) == Ok(process.Normal)
+  assert process.selector_receive(owner_exit, 1000) == Ok(process.Normal)
+  assert process.receive(cleanup_started, 0) == Error(Nil)
+}
+
+@external(erlang, "gen_server", "stop")
+fn stop_server(pid: process.Pid) -> dynamic.Dynamic
+
+pub fn disconnect_stops_blocked_streaming_workers_test() -> Nil {
+  expect_blocked_workers_killed(fn(_server, client) { client.close(client) })
+}
+
+pub fn server_shutdown_stops_blocked_streaming_workers_test() -> Nil {
+  expect_blocked_workers_killed(fn(server, client) {
+    let _stopped = stop_server(server)
+    client.close(client)
+  })
+}
+
+pub fn server_shutdown_bounds_a_client_initiated_drain_test() -> Nil {
+  expect_blocked_workers_killed(fn(server, client) {
+    let #(goaway, client) =
+      client.send(client, frame.Goaway(0, frame.NoError, <<>>))
+      |> client.skip_until(fn(received) {
+        case received {
+          frame.Goaway(..) -> True
+          _frame -> False
+        }
+      })
+    let assert frame.Goaway(last_stream_id: 3, error: frame.NoError, ..) =
+      goaway
+
+    let _stopped = stop_server(server)
+    assert client.is_closed(client)
+  })
+}
+
+pub fn server_shutdown_finishes_sse_after_client_goaway_test() -> Nil {
+  let ready = process.new_subject()
+  let handler = fn(_req: request.Request(ewe.Connection)) {
+    ewe.sse(
+      response.new(200),
+      on_init: fn(_conn, selector) {
+        process.send(ready, Nil)
+        #(Nil, selector)
+      },
+      handler: fn(_conn, _state, _message) { ewe.continue(Nil) },
+      on_close: fn(_state) { Nil },
+    )
+  }
+  let #(server, client) = start_shutdown_client(handler)
+  let #(headers, client) = client.get(client, 1, "/") |> client.receive
+  let assert frame.Headers(stream_id: 1, end_stream: False, ..) = headers
+  let assert Ok(Nil) = process.receive(ready, 1000)
+  let #(goaway, client) =
+    client.send(client, frame.Goaway(0, frame.NoError, <<>>))
+    |> client.receive
+  let assert frame.Goaway(last_stream_id: 1, error: frame.NoError, ..) = goaway
+
+  let _stopped = stop_server(server)
+  let #(last, client) = client.receive(client)
+  assert last == frame.Data(1, True, <<>>, 0)
+  assert client.is_closed(client)
+}
+
+const shutdown_timeout_ms = 1000
+
+fn start_shutdown_client(
+  handler: fn(request.Request(ewe.Connection)) -> response.Response(ewe.Body),
+) -> #(process.Pid, client.Client) {
+  let assert Ok(actor.Started(
+    pid: server,
+    data: ewe.TcpSocketAddress(port:, ..),
+  )) =
+    ewe.new(handler)
+    |> ewe.shutdown_timeout(shutdown_timeout_ms)
+    |> ewe.listening_random
+    |> ewe.quiet
+    |> ewe.start
+  #(server, client.handshake(port, []))
+}
+
+fn expect_blocked_workers_killed(
+  stop: fn(process.Pid, client.Client) -> Nil,
+) -> Nil {
+  let started = process.new_subject()
+  let handler = fn(_req: request.Request(ewe.Connection)) {
+    use _writer <- ewe.stream_response(response.new(200))
+    process.send(started, process.self())
+    let _timeout = process.receive(process.new_subject(), 4000)
+    Ok(Nil)
+  }
+
+  let #(server, client) = start_shutdown_client(handler)
+  let client =
+    client
+    |> client.get(1, "/")
+    |> client.get(3, "/")
+
+  let assert Ok(first) = process.receive(started, 1000)
+  let assert Ok(second) = process.receive(started, 1000)
+  let first_exit = monitor_exit(first)
+  let second_exit = monitor_exit(second)
+  let deadline = connection.monotonic_ms() + shutdown_timeout_ms + 250
+
+  stop(server, client)
+  expect_killed_by(first_exit, deadline)
+  expect_killed_by(second_exit, deadline)
+}
+
+fn expect_killed_by(
+  exit: process.Selector(process.ExitReason),
+  deadline: Int,
+) -> Nil {
+  let remaining = deadline - connection.monotonic_ms()
+  assert remaining > 0
+  assert process.selector_receive(exit, remaining) == Ok(process.Killed)
 }
 
 pub fn goaway_error_from_client_closes_at_once_test() -> Nil {

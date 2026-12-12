@@ -4,6 +4,7 @@ import ewe/internal/http1/connection as http1_connection
 import ewe/internal/http2
 import ewe/internal/http2/connection as http2_connection
 import gleam/bit_array
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/option
 import logging
@@ -184,6 +185,11 @@ fn start_http2(
     process.new_selector()
     |> process.select(detection.connection_messages)
     |> process.select_map(commands, connection.Http2Command)
+    |> process.select_record(
+      atom.create("$gen_call"),
+      2,
+      connection.Http2SupervisorCall,
+    )
     |> process.select_trapped_exits(connection.Http2Exit)
 
   http2.start(
@@ -215,7 +221,7 @@ fn from_http2(
 ) -> tup.Next(State, connection.ConnectionMessage) {
   case next {
     http2.Continue(state) -> tup.continue(Http2(state))
-    http2.Close -> tup.stop()
+    http2.Close(state) -> tup.stop_with_state(Http2(state))
   }
 }
 

@@ -19,7 +19,7 @@ pub type Options {
     rapid_reset_window_ms: Int,
     rapid_reset_threshold: Int,
     handshake_timeout_ms: Int,
-    drain_timeout_ms: Int,
+    shutdown_timeout_ms: Int,
     idle_timeout_ms: Int,
     recv_window_low_water_mark: Int,
     recv_window_high_water_mark: Int,
@@ -29,6 +29,8 @@ pub type Options {
     body_read_timeout_ms: Int,
   )
 }
+
+pub const default_shutdown_timeout_ms = 15_000
 
 pub fn default_options() -> Options {
   Options(
@@ -42,7 +44,7 @@ pub fn default_options() -> Options {
     rapid_reset_window_ms: 10_000,
     rapid_reset_threshold: 100,
     handshake_timeout_ms: 10_000,
-    drain_timeout_ms: 4000,
+    shutdown_timeout_ms: default_shutdown_timeout_ms,
     idle_timeout_ms: 60_000,
     recv_window_low_water_mark: 65_536,
     recv_window_high_water_mark: 262_144,
@@ -125,17 +127,17 @@ pub type WebsocketStream {
 }
 
 pub type Interrupted {
-  StreamReset
+  EweStreamReset
   StreamEnded
-  ConnectionClosed
+  EweConnectionClosed
   TimedOut
 }
 
 pub fn interrupted_to_string(interrupted: Interrupted) -> String {
   case interrupted {
-    StreamReset -> "the client reset the stream"
+    EweStreamReset -> "the client reset the stream"
     StreamEnded -> "the response had already ended"
-    ConnectionClosed -> "the connection closed"
+    EweConnectionClosed -> "the connection closed"
     TimedOut -> "the client did not read the response in time"
   }
 }

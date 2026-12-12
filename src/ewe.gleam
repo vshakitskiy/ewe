@@ -619,7 +619,7 @@ pub fn default_http2_options() -> Http2Options {
     rapid_reset_window_ms:,
     rapid_reset_threshold:,
     handshake_timeout_ms:,
-    drain_timeout_ms: _drain_timeout,
+    shutdown_timeout_ms: _shutdown_timeout,
     idle_timeout_ms:,
     recv_window_low_water_mark:,
     recv_window_high_water_mark:,
@@ -741,7 +741,7 @@ fn to_internal_http2_options(
       defaults.handshake_timeout_ms,
       "handshake_timeout",
     ),
-    drain_timeout_ms: shutdown_timeout - shutdown_timeout / 10,
+    shutdown_timeout_ms: shutdown_timeout,
     idle_timeout_ms: at_least(
       options.idle_timeout,
       1,
@@ -807,8 +807,6 @@ pub opaque type Builder {
   )
 }
 
-const default_shutdown_timeout: Int = 15_000
-
 const default_buffer_size: Int = 65_536
 
 /// Create a new server configuration. The handler is called for every request
@@ -866,7 +864,7 @@ pub fn new(
         UnixSocketAddress(path:) -> io.println("Listening on unix:" <> path)
       }
     },
-    shutdown_timeout: default_shutdown_timeout,
+    shutdown_timeout: http2_connection.default_shutdown_timeout_ms,
     buffer_size: default_buffer_size,
   )
 }
@@ -1109,7 +1107,7 @@ pub fn start(
     at_least(
       builder.shutdown_timeout,
       1,
-      default_shutdown_timeout,
+      http2_connection.default_shutdown_timeout_ms,
       "shutdown_timeout",
     )
 
@@ -1470,8 +1468,8 @@ pub fn socket_reason_to_string(reason: SocketReason) -> String {
 
 fn from_interrupted(interrupted: http2_connection.Interrupted) -> SendError {
   case interrupted {
-    http2_connection.StreamReset -> StreamReset
-    http2_connection.ConnectionClosed
+    http2_connection.EweStreamReset -> StreamReset
+    http2_connection.EweConnectionClosed
     | http2_connection.TimedOut
     | http2_connection.StreamEnded -> ConnectionClosed
   }
