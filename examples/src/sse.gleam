@@ -58,6 +58,7 @@ fn handle_request(
           |> response.set_body(file)
           |> response.set_header("content-type", "text/html")
         }
+
         Error(_error) ->
           response.new(500)
           |> response.set_body(ewe.Empty)
@@ -102,11 +103,13 @@ fn handle_request(
               response.new(200)
               |> response.set_body(ewe.Empty)
             }
+
             Error(Nil) ->
               response.new(400)
               |> response.set_body(ewe.Empty)
           }
         }
+
         Error(_body_error) ->
           response.new(400)
           |> response.set_body(ewe.Empty)

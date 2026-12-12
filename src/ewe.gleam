@@ -268,11 +268,12 @@ fn from_internal_endpoint(endpoint: tup.Endpoint) -> SocketAddress {
 ///
 /// The address is read once when the client connects.
 pub fn get_client_info(connection: Connection) -> SocketAddress {
-  case connection {
+  let endpoint = case connection {
     connection.Http1(connection) -> connection.peer
     connection.Http2(connection) -> connection.peer
   }
-  |> from_internal_endpoint
+
+  from_internal_endpoint(endpoint)
 }
 
 /// Get the address the server is listening on. This is how you find the port
@@ -351,6 +352,7 @@ fn to_internal_tls(
         tls,
         tup.Required(trusting: to_internal_trust_store(verification)),
       )
+
     option.None -> tls
   }
 }
@@ -424,7 +426,7 @@ pub fn default_http1_options() -> Http1Options {
   )
 }
 
-fn out_of_range(field: String, value: String, default: String) -> Nil {
+fn log_option_fallback(field: String, value: String, default: String) -> Nil {
   logging.log(
     logging.Warning,
     field <> " of " <> value <> " is out of range, using " <> default,
@@ -434,8 +436,9 @@ fn out_of_range(field: String, value: String, default: String) -> Nil {
 fn at_least(value: Int, minimum: Int, default: Int, field: String) -> Int {
   case value >= minimum {
     True -> value
+
     False -> {
-      out_of_range(field, int.to_string(value), int.to_string(default))
+      log_option_fallback(field, int.to_string(value), int.to_string(default))
       default
     }
   }
@@ -450,8 +453,9 @@ fn within(
 ) -> Int {
   case value >= minimum && value <= maximum {
     True -> value
+
     False -> {
-      out_of_range(field, int.to_string(value), int.to_string(default))
+      log_option_fallback(field, int.to_string(value), int.to_string(default))
       default
     }
   }
@@ -465,9 +469,10 @@ fn optional_at_least(
 ) -> option.Option(Int) {
   case value {
     option.Some(limit) if limit < minimum -> {
-      out_of_range(field, int.to_string(limit), limit_to_string(default))
+      log_option_fallback(field, int.to_string(limit), limit_to_string(default))
       default
     }
+
     _value -> value
   }
 }
@@ -656,8 +661,9 @@ fn to_internal_http2_options(
     options.recv_window_high_water_mark
   {
     low, high if low > 0 && low < high && high <= max_window_size -> #(low, high)
+
     low, high -> {
-      out_of_range(
+      log_option_fallback(
         "recv window water marks",
         int.to_string(low) <> " and " <> int.to_string(high),
         int.to_string(defaults.recv_window_low_water_mark)
@@ -856,6 +862,7 @@ pub fn new(
 
           io.println("Listening on " <> url)
         }
+
         UnixSocketAddress(path:) -> io.println("Listening on unix:" <> path)
       }
     },
@@ -1044,6 +1051,7 @@ fn to_internal_crash_response(
 ) -> response.Response(connection.Body) {
   let body = case crash.body {
     Bytes(_tree) | Text(_text) | Empty -> to_internal_body(crash.body)
+
     File(_file) | Streaming(_stream) | Sse(_sse) | Websocket(_websocket) -> {
       logging.log(
         logging.Warning,
@@ -1145,6 +1153,7 @@ pub fn start(
         False -> server_builder
       }
     }
+
     UnixBind(path:) -> tup.listening(server_builder, on: tup.Unix(path:))
   }
 
@@ -1338,23 +1347,27 @@ pub fn read_body_chunk(
     connection.Http1(connection) ->
       case http1.read_body_chunk(connection, max_chunk_bytes:, limit:) {
         Ok(http1.Chunk(data, connection)) ->
-          Ok(chunk_read(req, data, connection.Http1(connection)))
-        Ok(http1.Done(trailers)) -> Ok(done_read(req, trailers))
+          Ok(request_body_chunk_event(req, data, connection.Http1(connection)))
+        Ok(http1.Done(trailers)) -> Ok(request_body_done_event(req, trailers))
         Error(error) -> Error(from_internal_http1_body_error(error))
       }
-    connection.Http2(connection) ->
-      case
+
+    connection.Http2(connection) -> {
+      let body_read =
         http2_connection.read_body_chunk(connection, max_chunk_bytes:, limit:)
-      {
+
+      case body_read {
         Ok(http2_connection.Chunk(data, connection)) ->
-          Ok(chunk_read(req, data, connection.Http2(connection)))
-        Ok(http2_connection.Done(trailers)) -> Ok(done_read(req, trailers))
+          Ok(request_body_chunk_event(req, data, connection.Http2(connection)))
+        Ok(http2_connection.Done(trailers)) ->
+          Ok(request_body_done_event(req, trailers))
         Error(error) -> Error(from_internal_http2_body_error(error))
       }
+    }
   }
 }
 
-fn chunk_read(
+fn request_body_chunk_event(
   req: request.Request(Connection),
   data: BitArray,
   body: Connection,
@@ -1362,7 +1375,7 @@ fn chunk_read(
   Chunk(data, request.set_body(req, body))
 }
 
-fn done_read(
+fn request_body_done_event(
   req: request.Request(Connection),
   trailers: List(#(String, String)),
 ) -> ReadEvent {
@@ -1486,6 +1499,7 @@ fn to_send_error(error: socket.SocketError) -> SendError {
     socket.Eintr -> SocketError(Interrupted)
     socket.Enotsup | socket.Unsupported -> SocketError(NotSupported)
     socket.Eio -> SocketError(IoError)
+
     _remaining -> {
       logging.log(
         logging.Warning,
@@ -1545,6 +1559,7 @@ pub fn send_chunk(
       encoder.send_chunk(writer, chunk)
       |> result.map(connection.Http1Writer)
       |> result.map_error(to_send_error)
+
     connection.Http2Writer(writer) ->
       http2_worker.send_chunk(writer, chunk)
       |> result.map(connection.Http2Writer)
@@ -1888,6 +1903,7 @@ pub fn send_close_frame(
         http1_websocket.send_close_frame(conn, to_internal_close_reason(reason))
       Nil
     }
+
     connection.Http2Websocket(conn) -> {
       let _sent =
         http2_websocket.send_close_frame(conn, to_internal_close_reason(reason))
@@ -1971,6 +1987,7 @@ pub fn websocket(
             )),
           )
         }
+
         Error(error) -> {
           logging.log(
             logging.Debug,
@@ -1981,6 +1998,7 @@ pub fn websocket(
           response.set_body(response.new(400), Empty)
         }
       }
+
     connection.Http2(conn) ->
       case http2_websocket.handshake(request, conn.connect_protocol) {
         Ok(http2_websocket.Handshake(compression:)) -> {
@@ -1995,6 +2013,7 @@ pub fn websocket(
             )),
           )
         }
+
         Error(error) -> {
           logging.log(
             logging.Debug,
@@ -2027,6 +2046,7 @@ fn extension_headers(
     option.Some(extensions) -> [
       #("sec-websocket-extensions", compression_header(extensions)),
     ]
+
     option.None -> []
   }
 }

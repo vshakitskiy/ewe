@@ -182,6 +182,7 @@ fn read_all(
   case next_chunk(stream) {
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(#(bytes_tree.to_bit_array(acc), trailers))
+
     Ok(Chunk(data, stream)) ->
       case stream.body_bytes_received > limit {
         True -> Error(BodyTooLarge)
@@ -203,23 +204,17 @@ pub fn read_body_chunk(
   case next_chunk(stream) {
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(Done(trailers))
-    Ok(Chunk(data, stream)) ->
-      case stream.body_bytes_received > limit {
-        True -> Error(BodyTooLarge)
-        False -> Ok(split(stream, data, max_chunk_bytes))
-      }
-  }
-}
 
-fn split(
-  stream: RequestStream,
-  data: BitArray,
-  max_chunk_bytes: Int,
-) -> BodyReadEvent {
-  case data {
-    <<chunk:bytes-size(max_chunk_bytes), pending_body_bytes:bits>> ->
-      Chunk(chunk, RequestStream(..stream, pending_body_bytes:))
-    _data -> Chunk(data, RequestStream(..stream, pending_body_bytes: <<>>))
+    Ok(Chunk(_data, stream)) if stream.body_bytes_received > limit ->
+      Error(BodyTooLarge)
+
+    Ok(Chunk(data, stream)) ->
+      case data {
+        <<chunk:bytes-size(max_chunk_bytes), pending_body_bytes:bits>> ->
+          Ok(Chunk(chunk, RequestStream(..stream, pending_body_bytes:)))
+        _data ->
+          Ok(Chunk(data, RequestStream(..stream, pending_body_bytes: <<>>)))
+      }
   }
 }
 
@@ -227,7 +222,8 @@ fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
   case stream.has_body, stream.pending_body_bytes, stream.pending_trailers {
     False, _pending, _trailers -> Ok(Done([]))
     True, <<>>, option.Some(trailers) -> Ok(Done(trailers))
-    True, <<>>, option.None -> pull(stream)
+    True, <<>>, option.None -> request_body_chunk(stream)
+
     True, pending_body_bytes, _trailers ->
       Ok(Chunk(
         pending_body_bytes,
@@ -236,7 +232,9 @@ fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
   }
 }
 
-fn pull(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
+fn request_body_chunk(
+  stream: RequestStream,
+) -> Result(BodyReadEvent, BodyError) {
   let reply_ref = reference.new()
   let reply_to =
     process.unsafely_create_subject(
@@ -251,6 +249,7 @@ fn pull(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
     Ok(DoneEvent(trailers)) -> Ok(Done(trailers))
     Ok(ChunkEvent(data)) ->
       Ok(Chunk(data, count_received_body_bytes(stream, data)))
+
     Ok(LastChunkEvent(data, trailers)) ->
       Ok(Chunk(
         data,

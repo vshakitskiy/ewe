@@ -57,9 +57,11 @@ pub fn split_host_port(
 ) -> Result(#(BitArray, option.Option(Int)), Nil) {
   case value {
     <<"[", _remaining:bits>> -> split_bracketed_host(value)
+
     _value ->
       case find_colon(value) {
         Error(Nil) -> Ok(#(value, None))
+
         Ok(position) -> {
           let size = bit_array.byte_size(value)
           let assert <<
@@ -91,6 +93,7 @@ fn split_bracketed_host(
 ) -> Result(#(BitArray, option.Option(Int)), Nil) {
   case find_close_bracket(value) {
     Error(Nil) -> Error(Nil)
+
     Ok(position) -> {
       let size = bit_array.byte_size(value)
       let assert <<
@@ -100,11 +103,13 @@ fn split_bracketed_host(
 
       case remaining {
         <<>> -> Ok(#(host, None))
+
         <<":", port:bits>> ->
           case parse_port(port) {
             Ok(port) -> Ok(#(host, Some(port)))
             Error(Nil) -> Error(Nil)
           }
+
         _remaining -> Error(Nil)
       }
     }
@@ -164,9 +169,11 @@ pub fn is_valid_uri_host(host: BitArray) -> Bool {
               ipvfuture_version(version, False)
             _ipv6 -> is_ipv6_literal(literal)
           }
+
         _malformed -> False
       }
     }
+
     _registered_name -> valid_reg_name(host)
   }
 }

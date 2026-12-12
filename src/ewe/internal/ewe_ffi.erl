@@ -704,9 +704,9 @@ is_field_value(Value) ->
   not ?IS_HTTP_OWS_BYTE(First) andalso not ?IS_HTTP_OWS_BYTE(Last) andalso is_valid_value(Value).
 
 %% Validates an HTTP/2 field value checking the complete value as UTF-8 when
-%% value_bytes/2 reports unicode.
+%% scan_http2_value/2 reports unicode.
 is_valid_value(Value) ->
-  case value_bytes(Value, ascii) of
+  case scan_http2_value(Value, ascii) of
     ascii ->
       true;
     unicode ->
@@ -715,7 +715,7 @@ is_valid_value(Value) ->
       false
   end.
 
-%% First byte above the forbidden values NUL, LF and CR in value_bytes/2.
+%% First byte above the forbidden values NUL, LF and CR in scan_http2_value/2.
 -define(AFTER_CR, ($\r + 1)).
 
 %% Searches an HTTP/2 field value for NUL, CR and LF. Returns ascii, unicode
@@ -731,12 +731,12 @@ is_valid_value(Value) ->
 %%     ... 61 62 63 C3 | A9 64 ...
 %%                 |______|
 %%                     é
-value_bytes(<<A:?PACKED_BITS,
-              B:?PACKED_BITS,
-              C:?PACKED_BITS,
-              D:?PACKED_BITS,
-              Rest/binary>>,
-            Kind)
+scan_http2_value(<<A:?PACKED_BITS,
+                   B:?PACKED_BITS,
+                   C:?PACKED_BITS,
+                   D:?PACKED_BITS,
+                   Rest/binary>>,
+                 Kind)
   when (A - ?AFTER_CR * ?LOW_BITS
         bor A
         bor (B - ?AFTER_CR * ?LOW_BITS)
@@ -747,27 +747,28 @@ value_bytes(<<A:?PACKED_BITS,
         bor D)
        band ?HIGH_BITS
        =:= 0 ->
-  value_bytes(Rest, Kind);
-value_bytes(<<A:?PACKED_BITS,
-              B:?PACKED_BITS,
-              C:?PACKED_BITS,
-              D:?PACKED_BITS,
-              Rest/binary>>,
-            Kind)
+  scan_http2_value(Rest, Kind);
+scan_http2_value(<<A:?PACKED_BITS,
+                   B:?PACKED_BITS,
+                   C:?PACKED_BITS,
+                   D:?PACKED_BITS,
+                   Rest/binary>>,
+                 Kind)
   when ?HAS_LESS(A, ?AFTER_CR)
        bor ?HAS_LESS(B, ?AFTER_CR)
        bor ?HAS_LESS(C, ?AFTER_CR)
        bor ?HAS_LESS(D, ?AFTER_CR)
        =:= 0 ->
-  value_bytes(Rest, text_kind(Kind, (A bor B bor C bor D) band ?HIGH_BITS));
-value_bytes(<<Word:?PACKED_BITS, Rest/binary>>, Kind)
+  scan_http2_value(Rest, text_kind(Kind, (A bor B bor C bor D) band ?HIGH_BITS));
+scan_http2_value(<<Word:?PACKED_BITS, Rest/binary>>, Kind)
   when ?HAS_LESS(Word, ?AFTER_CR) =:= 0 ->
-  value_bytes(Rest, text_kind(Kind, Word band ?HIGH_BITS));
-value_bytes(<<Byte, Rest/binary>>, Kind) when Byte =/= 0, Byte =/= $\n, Byte =/= $\r ->
-  value_bytes(Rest, text_kind(Kind, Byte band ?NON_ASCII));
-value_bytes(<<>>, Kind) ->
+  scan_http2_value(Rest, text_kind(Kind, Word band ?HIGH_BITS));
+scan_http2_value(<<Byte, Rest/binary>>, Kind)
+  when Byte =/= 0, Byte =/= $\n, Byte =/= $\r ->
+  scan_http2_value(Rest, text_kind(Kind, Byte band ?NON_ASCII));
+scan_http2_value(<<>>, Kind) ->
   Kind;
-value_bytes(_Value, _Kind) ->
+scan_http2_value(_Value, _Kind) ->
   invalid.
 
 %% Tracks whether any non-ASCII byte has been encountered.

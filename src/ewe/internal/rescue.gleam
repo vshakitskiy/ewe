@@ -17,6 +17,7 @@ pub fn run_message_handler(
 ) -> connection.Next(user_state, user_message) {
   case run(callback) {
     Ok(next) -> next
+
     Error(details) -> {
       log_crash(callback_name, details)
       connection.StopAbnormal("the handler crashed")

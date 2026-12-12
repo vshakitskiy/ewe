@@ -69,6 +69,7 @@ pub fn parse_request_fields(
 
       case port {
         None -> Error(InvalidAuthority)
+
         Some(_port) ->
           Request(
             method:,
@@ -84,14 +85,17 @@ pub fn parse_request_fields(
           |> Ok
       }
     }
+
     http.Connect, Some(_protocol) if extended_connect -> {
       use Nil <- result.try(reject_content_length(section.content_length))
-      use request <- result.map(target_request(section, method))
+      use request <- result.map(build_request_from_fields(section, method))
       DecodedRequest(request:, content_length: None, protocol:)
     }
+
     _method, Some(_protocol) -> Error(UnexpectedProtocol)
+
     _method, None -> {
-      use request <- result.map(target_request(section, method))
+      use request <- result.map(build_request_from_fields(section, method))
       DecodedRequest(
         request:,
         content_length: section.content_length,
@@ -116,7 +120,7 @@ fn empty_section() -> FieldSection {
   )
 }
 
-fn target_request(
+fn build_request_from_fields(
   section: FieldSection,
   method: http.Method,
 ) -> Result(request.Request(Nil), Malformed) {
@@ -156,6 +160,7 @@ fn resolve_authority(
   case section.authority, section.host {
     Some(authority), None -> parse_authority(authority)
     None, Some(host) -> parse_authority(<<host:utf8>>)
+
     Some(authority), Some(host_header) -> {
       use #(host, port) <- result.try(parse_authority(authority))
       use #(header_host, header_port) <- result.try(
@@ -163,15 +168,17 @@ fn resolve_authority(
       )
       let default_port = default_port(scheme)
 
-      case
+      let authority_matches =
         string.lowercase(host) == string.lowercase(header_host)
         && option.unwrap(port, default_port)
         == option.unwrap(header_port, default_port)
-      {
+
+      case authority_matches {
         True -> Ok(#(host, port))
         False -> Error(InvalidAuthority)
       }
     }
+
     None, None -> Error(InvalidAuthority)
   }
 }
@@ -208,6 +215,7 @@ fn required(value: option.Option(a)) -> Result(a, Malformed) {
 fn headers(section: FieldSection) -> List(#(String, String)) {
   case section.cookies {
     [] -> list.reverse(section.headers)
+
     cookies ->
       list.reverse([
         #("cookie", string.join(list.reverse(cookies), "; ")),
@@ -223,30 +231,34 @@ fn add_field(
   let #(name, value) = field
 
   case name {
-    <<":", _pseudo:bits>> -> add_pseudo(section, name, value)
-    _regular -> add_regular(section, name, value)
+    <<":", _pseudo:bits>> -> add_pseudo_field(section, name, value)
+    _regular -> add_regular_field(section, name, value)
   }
 }
 
-fn add_pseudo(
+fn add_pseudo_field(
   section: FieldSection,
   name: BitArray,
   value: BitArray,
 ) -> Result(FieldSection, Malformed) {
   case section.seen_regular_field, name {
     True, _name -> Error(PseudoHeaderAfterRegular)
+
     False, <<":method">> -> {
       use method <- set_unique_pseudo_field(section.method, value, False)
       Ok(FieldSection(..section, method:))
     }
+
     False, <<":scheme">> -> {
       use scheme <- set_unique_pseudo_field(section.scheme, value, False)
       Ok(FieldSection(..section, scheme:))
     }
+
     False, <<":authority">> -> {
       use authority <- set_unique_pseudo_field(section.authority, value, True)
       Ok(FieldSection(..section, authority:))
     }
+
     False, <<":path">> -> {
       use path_and_query <- set_unique_pseudo_field(
         section.path_and_query,
@@ -255,10 +267,12 @@ fn add_pseudo(
       )
       Ok(FieldSection(..section, path_and_query:))
     }
+
     False, <<":protocol">> -> {
       use protocol <- set_unique_pseudo_field(section.protocol, value, True)
       Ok(FieldSection(..section, protocol:))
     }
+
     False, _unknown -> Error(UnknownPseudoHeader)
   }
 }
@@ -272,6 +286,7 @@ fn set_unique_pseudo_field(
   case current, value {
     Some(_current), _value -> Error(DuplicatePseudoHeader)
     None, <<>> -> Error(MissingPseudoHeader)
+
     None, _value ->
       case !validate_value_bytes || is_http2_field_value(value) {
         True -> set(Some(value))
@@ -280,7 +295,7 @@ fn set_unique_pseudo_field(
   }
 }
 
-fn add_regular(
+fn add_regular_field(
   section: FieldSection,
   name: BitArray,
   value: BitArray,
@@ -296,14 +311,17 @@ fn add_regular(
     | "upgrade" -> Error(ConnectionSpecificField)
     "te" if value != "trailers" -> Error(ConnectionSpecificField)
     "cookie" -> Ok(FieldSection(..section, cookies: [value, ..section.cookies]))
+
     "content-length" ->
       case section.content_length, target.parse_decimal(<<value:utf8>>) {
         None, Ok(length) ->
           FieldSection(..section, content_length: Some(length))
           |> push_header(name, value)
           |> Ok
+
         _duplicate, _parsed -> Error(InvalidContentLength)
       }
+
     "host" ->
       case section.host {
         None ->
@@ -312,8 +330,10 @@ fn add_regular(
             name,
             value,
           ))
+
         Some(_host) -> Error(InvalidAuthority)
       }
+
     _name -> Ok(push_header(section, name, value))
   }
 }
@@ -333,7 +353,7 @@ pub fn parse_trailer_fields(
     list.try_fold(fields, empty_section(), fn(section, field) {
       case field {
         #(<<":", _pseudo:bits>>, _value) -> Error(UnknownPseudoHeader)
-        #(name, value) -> add_regular(section, name, value)
+        #(name, value) -> add_regular_field(section, name, value)
       }
     }),
   )
@@ -363,6 +383,7 @@ fn parse_method(value: BitArray) -> Result(http.Method, Malformed) {
     <<"PATCH">> -> Ok(http.Patch)
     <<"CONNECT">> -> Ok(http.Connect)
     <<"TRACE">> -> Ok(http.Trace)
+
     _method ->
       unsafe_to_string(value)
       |> http.parse_method

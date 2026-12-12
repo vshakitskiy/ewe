@@ -1,11 +1,12 @@
 import gleam/list
 
 pub fn has_token(value: BitArray, token: BitArray) -> Bool {
-  value == token || list.contains(split_comma_list(value), token)
-}
+  value == token
+  || {
+    let tokens = split_comma(value) |> list.map(trim_ows)
 
-fn split_comma_list(value: BitArray) -> List(BitArray) {
-  split_comma(value) |> list.map(trim_ows)
+    list.contains(tokens, token)
+  }
 }
 
 @external(erlang, "ewe_ffi", "split_comma")

@@ -23,6 +23,7 @@ pub fn new() -> Outbox {
 pub fn push(outbox: Outbox, piece: Piece) -> Outbox {
   case piece_size(piece) {
     0 -> outbox
+
     size ->
       Outbox(
         ..outbox,
@@ -51,14 +52,16 @@ pub fn take(
 ) -> Result(#(Piece, Bool, Outbox), error) {
   case queue.pop(outbox.items) {
     Error(Nil) -> Ok(#(Bytes(bytes_tree.new(), 0), outbox.input_ended, outbox))
+
     Ok(#(File(descriptor:, offset:, length:), items))
       if limit >= file_read_chunk_bytes
     -> {
       let taken = int.min(length, limit)
       let items =
         requeue_file_remainder(items, descriptor, offset, taken, length)
-      Ok(finish_take(outbox, File(descriptor, offset, taken), items))
+      Ok(account_for_taken_piece(outbox, File(descriptor, offset, taken), items))
     }
+
     Ok(#(File(descriptor:, offset:, length:), items)) -> {
       let size = int.min(length, file_read_chunk_bytes)
       use bits <- result.try(read(descriptor, offset, size))
@@ -68,10 +71,11 @@ pub fn take(
       Outbox(..outbox, items: queue.push_front(items, bytes(bits)))
       |> take(limit, read)
     }
+
     Ok(#(Bytes(bytes:, size:), items)) -> {
       let #(bytes, size, items) =
-        gather(bytes_tree.new(), 0, bytes, size, items, limit)
-      Ok(finish_take(outbox, Bytes(bytes, size), items))
+        coalesce_byte_pieces(bytes_tree.new(), 0, bytes, size, items, limit)
+      Ok(account_for_taken_piece(outbox, Bytes(bytes, size), items))
     }
   }
 }
@@ -89,7 +93,7 @@ fn requeue_file_remainder(
   }
 }
 
-fn finish_take(
+fn account_for_taken_piece(
   outbox: Outbox,
   taken: Piece,
   items: queue.Queue(Piece),
@@ -102,7 +106,7 @@ fn finish_take(
   )
 }
 
-fn gather(
+fn coalesce_byte_pieces(
   acc: bytes_tree.BytesTree,
   acc_size: Int,
   bytes: bytes_tree.BytesTree,
@@ -119,10 +123,11 @@ fn gather(
 
       case queue.pop(items) {
         Ok(#(Bytes(bytes:, size:), rest)) if acc_size < limit ->
-          gather(acc, acc_size, bytes, size, rest, limit)
+          coalesce_byte_pieces(acc, acc_size, bytes, size, rest, limit)
         Ok(_next) | Error(Nil) -> #(acc, acc_size, items)
       }
     }
+
     False -> {
       let assert <<head:bytes-size(room_bytes), rest:bits>> =
         bytes_tree.to_bit_array(bytes)

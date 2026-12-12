@@ -51,9 +51,11 @@ fn handle_request(
           |> response.set_header("content-type", "application/octet-stream")
           |> response.set_body(file)
         }
+
         Error(_error) -> not_found()
       }
     }
+
     False -> not_found()
   }
 }

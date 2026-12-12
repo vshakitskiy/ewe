@@ -89,7 +89,7 @@ pub type ConnectionMessage {
   Http2Respond(stream_id: Int, response: response.Response(Body))
   Http2Exit(process.ExitMessage)
   Http2DrainTimeout
-  Http2Resume
+  Http2ResumeOutput
   Http2KillWorker(pid: process.Pid)
 }
 
@@ -105,9 +105,8 @@ pub fn select_exits(
 ) -> process.Selector(a) {
   let parent = parent_pid()
 
-  process.select_trapped_exits(selector, fn(exit) {
-    map(classify_exit(exit, parent))
-  })
+  use exit <- process.select_trapped_exits(selector)
+  map(classify_exit(exit, parent))
 }
 
 fn classify_exit(

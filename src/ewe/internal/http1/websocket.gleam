@@ -48,6 +48,7 @@ pub fn handshake(
     option.None -> Error(MissingUpgradeIntent)
     option.Some(http1_connection.OtherUpgrade(..)) ->
       Error(WrongUpgradeProtocol)
+
     option.Some(http1_connection.WebsocketUpgrade(key:, version:, extensions:)) -> {
       use Nil <- result.try(case version {
         option.Some("13") -> Ok(Nil)
@@ -84,6 +85,7 @@ pub fn run(
         handler,
         on_close,
       )
+
     Error(reason) -> {
       websocks.close_context(conn.context)
       connection.StoppedAbnormal(socket.describe_error(reason))
@@ -118,11 +120,13 @@ fn receive_socket_event(
   case process.selector_receive_forever(selector) {
     http1.SocketData(data) -> websocket.Data(data, end_of_input: False)
     http1.UserMessage(message) -> websocket.User(message)
+
     http1.SocketPassive ->
       case activate(conn) {
         Ok(Nil) -> receive_socket_event(conn, selector)
         Error(reason) -> websocket.Failed(socket.describe_error(reason))
       }
+
     http1.Exited(connection.LinkedProcessExitedNormally) ->
       receive_socket_event(conn, selector)
     http1.Exited(connection.ParentExited) -> websocket.Shutdown

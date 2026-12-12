@@ -197,8 +197,13 @@ fn parse_request_line(
   buffer: BitArray,
   options: http1.Options,
 ) -> ParseStep(#(http.Method, BitArray, Version, BitArray)) {
+  let buffer = case buffer {
+    <<"\r\n", remaining:bits>> -> remaining
+    _buffer -> buffer
+  }
+
   use #(line, remaining) <- try_step(extract_line(
-    skip_empty_line(buffer),
+    buffer,
     options.max_request_line_bytes,
     RequestLineTooLong,
     BadRequestLine,
@@ -211,13 +216,6 @@ fn parse_request_line(
   case valid_request_target(target) {
     True -> StepDone(#(method, target, version, remaining))
     False -> ParseError(BadTarget)
-  }
-}
-
-fn skip_empty_line(buffer: BitArray) -> BitArray {
-  case buffer {
-    <<"\r\n", remaining:bits>> -> remaining
-    _buffer -> buffer
   }
 }
 
@@ -239,17 +237,20 @@ fn parse_method(line: BitArray) -> ParseStep(#(http.Method, BitArray)) {
 fn parse_other_method(line: BitArray) -> ParseStep(#(http.Method, BitArray)) {
   case find_space(line) {
     Error(Nil) -> ParseError(BadRequestLine)
+
     Ok(position) ->
       case line {
         <<name:bytes-size(position), " ", remaining:bits>> ->
           case bit_array.to_string(name) {
             Error(Nil) -> ParseError(BadMethod)
+
             Ok(name) ->
               case http.parse_method(name) {
                 Ok(method) -> StepDone(#(method, remaining))
                 Error(Nil) -> ParseError(BadMethod)
               }
           }
+
         _line -> ParseError(BadRequestLine)
       }
   }
@@ -260,6 +261,7 @@ fn parse_target_version(bits: BitArray) -> ParseStep(#(BitArray, Version)) {
 
   case size <= version_suffix_size {
     True -> ParseError(BadRequestLine)
+
     False -> {
       let target_size = size - version_suffix_size
       case bits {
@@ -287,6 +289,7 @@ fn split_target(
       use path <- try_step(decode_utf8_component(target, BadTarget))
       StepDone(#(path, option.None))
     }
+
     Ok(position) -> {
       let size = bit_array.byte_size(target)
 
@@ -300,6 +303,7 @@ fn split_target(
           use query <- try_step(decode_utf8_component(query, BadTarget))
           StepDone(#(path, option.Some(query)))
         }
+
         _target -> ParseError(BadTarget)
       }
     }
@@ -313,13 +317,6 @@ fn decode_utf8_component(
   case bit_array.to_string(bits) {
     Ok(value) -> StepDone(value)
     Error(Nil) -> ParseError(on_error)
-  }
-}
-
-fn validate_path(method: http.Method, path: String) -> ParseStep(String) {
-  case target.has_request_path_form(method, path) {
-    True -> StepDone(path)
-    False -> ParseError(BadTarget)
   }
 }
 
@@ -339,9 +336,11 @@ fn resolve_target(
             Error(Nil) -> ParseError(BadTarget)
           }
         }
+
         Ok(_invalid_authority) -> ParseError(BadTarget)
         Error(Nil) -> ParseError(BadTarget)
       }
+
     _method -> {
       use #(authority, path, query) <- try_step(resolve_path(target, method))
       use header_host <- try_step(resolve_host(version, header_host))
@@ -363,6 +362,7 @@ fn resolve_path(
   case target {
     <<"/", _path:bits>> | <<"*">> ->
       resolve_origin_path(target, method, option.None)
+
     <<scheme:bytes-size(http_scheme_size), "://", remaining:bits>>
     | <<scheme:bytes-size(https_scheme_size), "://", remaining:bits>> ->
       case field.lowercase_ascii(scheme) {
@@ -370,8 +370,10 @@ fn resolve_path(
           use #(authority, origin) <- try_step(split_authority(remaining))
           resolve_origin_path(origin, method, authority)
         }
+
         _scheme -> resolve_other_absolute_uri(target)
       }
+
     _target -> resolve_other_absolute_uri(target)
   }
 }
@@ -384,8 +386,11 @@ fn resolve_origin_path(
   #(option.Option(#(String, option.Option(Int))), String, option.Option(String)),
 ) {
   use #(path, query) <- try_step(split_target(origin))
-  use path <- try_step(validate_path(method, path))
-  StepDone(#(authority, path, query))
+
+  case target.has_request_path_form(method, path) {
+    True -> StepDone(#(authority, path, query))
+    False -> ParseError(BadTarget)
+  }
 }
 
 fn resolve_other_absolute_uri(
@@ -413,6 +418,7 @@ fn resolve_other_absolute_uri(
       }
       StepDone(#(option.Some(#(host, port)), path, query))
     }
+
     Ok(_uri) | Error(Nil) -> ParseError(BadTarget)
   }
 }
@@ -428,18 +434,19 @@ fn split_authority(
       case split_authority_host(authority) {
         Ok(#(host, port)) if host != <<>> -> {
           use host <- try_step(decode_utf8_component(host, BadTarget))
-          StepDone(#(option.Some(#(host, port)), origin_form(origin)))
+
+          let origin = case origin {
+            <<"/", _path:bits>> -> origin
+            _query -> <<"/", origin:bits>>
+          }
+
+          StepDone(#(option.Some(#(host, port)), origin))
         }
+
         Ok(_empty_host) | Error(Nil) -> ParseError(BadTarget)
       }
-    _bits -> ParseError(BadTarget)
-  }
-}
 
-fn origin_form(origin: BitArray) -> BitArray {
-  case origin {
-    <<"/", _path:bits>> -> origin
-    _query -> <<"/", origin:bits>>
+    _bits -> ParseError(BadTarget)
   }
 }
 
@@ -510,11 +517,13 @@ fn resolve_metadata(
     option.Some(_length), ChunkedFinal -> ParseError(AmbiguousFraming)
     option.Some(length), NoTransferEncoding ->
       StepDone(complete_metadata(state, version, http1.Fixed(length)))
+
     option.None, ChunkedFinal ->
       case version {
         Http11 -> StepDone(complete_metadata(state, version, http1.Chunked))
         Http10 -> ParseError(AmbiguousFraming)
       }
+
     option.None, NoTransferEncoding ->
       StepDone(complete_metadata(state, version, http1.NoBody))
   }
@@ -553,6 +562,7 @@ fn resolve_upgrade(state: HeaderState) -> option.Option(http1.Upgrade) {
         version: state.websocket_version,
         extensions: state.websocket_extensions,
       ))
+
     True, option.Some(name) -> option.Some(http1.OtherUpgrade(name))
     True, option.None | False, _upgrade -> option.None
   }
@@ -565,16 +575,18 @@ pub fn parse_headers(
   state: HeaderState,
   options: http1.Options,
 ) -> ParseStep(#(List(#(String, String)), HeaderState, BitArray)) {
-  case
+  let header_line =
     extract_line(
       buffer,
       options.max_header_line_bytes,
       HeaderLineTooLong,
       BadHeader,
     )
-  {
+
+  case header_line {
     StepDone(#(<<>>, rest)) -> StepDone(#(list.reverse(acc), state, rest))
     StepDone(_line) if count >= options.max_headers -> ParseError(TooManyHeaders)
+
     StepDone(#(line, rest)) ->
       case split_field(line) {
         Ok(#(name, value)) ->
@@ -592,14 +604,18 @@ pub fn parse_headers(
                     options,
                   )
                 }
+
                 NeedMoreData -> NeedMoreData
                 ParseError(error) -> ParseError(error)
               }
             }
+
             False -> ParseError(BadHeader)
           }
+
         Error(Nil) -> ParseError(BadHeader)
       }
+
     NeedMoreData -> NeedMoreData
     ParseError(error) -> ParseError(error)
   }
@@ -614,15 +630,18 @@ fn record_header_metadata(
     "content-length" ->
       case state.content_length {
         option.Some(_length) -> ParseError(DuplicateContentLength)
+
         option.None ->
           case target.parse_decimal(value) {
             Ok(length) ->
               StepDone(
                 HeaderState(..state, content_length: option.Some(length)),
               )
+
             Error(Nil) -> ParseError(BadContentLength)
           }
       }
+
     "transfer-encoding" -> {
       let transfer_encoding = case
         state.transfer_encoding,
@@ -638,6 +657,7 @@ fn record_header_metadata(
       }
       StepDone(HeaderState(..state, transfer_encoding:))
     }
+
     "connection" -> {
       let requested = value |> field.lowercase_ascii |> split_comma_list
       let connection = case
@@ -653,10 +673,12 @@ fn record_header_metadata(
         state.connection_upgrade || list.contains(requested, <<"upgrade">>)
       StepDone(HeaderState(..state, connection:, connection_upgrade:))
     }
+
     "upgrade" -> {
       let lowered = value |> field.lowercase_ascii |> unsafe_to_string
       StepDone(HeaderState(..state, upgrade: option.Some(lowered)))
     }
+
     "sec-websocket-key" ->
       StepDone(
         HeaderState(
@@ -664,6 +686,7 @@ fn record_header_metadata(
           websocket_key: option.Some(unsafe_to_string(value)),
         ),
       )
+
     "sec-websocket-version" ->
       StepDone(
         HeaderState(
@@ -671,28 +694,34 @@ fn record_header_metadata(
           websocket_version: option.Some(unsafe_to_string(value)),
         ),
       )
+
     "sec-websocket-extensions" -> {
       let lowered = value |> field.lowercase_ascii |> unsafe_to_string
       StepDone(HeaderState(..state, websocket_extensions: option.Some(lowered)))
     }
+
     "expect" -> {
       let expect_continue =
         state.expect_continue
         || has_continue_expectation(field.lowercase_ascii(value))
       StepDone(HeaderState(..state, expect_continue:))
     }
+
     "host" ->
       case state.host {
         option.Some(_host) -> ParseError(DuplicateHost)
+
         option.None ->
           case split_authority_host(value) {
             Ok(#(host, port)) -> {
               let host = option.Some(#(unsafe_to_string(host), port))
               StepDone(HeaderState(..state, host:))
             }
+
             Error(Nil) -> ParseError(BadHost)
           }
       }
+
     _other -> StepDone(state)
   }
 }
@@ -721,11 +750,13 @@ pub fn extract_line(
 fn has_continue_expectation(value: BitArray) -> Bool {
   case value {
     <<" ", rest:bits>> | <<"\t", rest:bits>> -> has_continue_expectation(rest)
+
     <<"100-continue", rest:bits>> ->
       case field.trim_ows(rest) {
         <<>> | <<",", _remaining:bits>> -> True
         remaining -> next_expectation(remaining, False)
       }
+
     _other -> next_expectation(value, False)
   }
 }
@@ -796,6 +827,7 @@ fn scan_field_name(
       let assert Ok(name) = bit_array.slice(source_line, 0, name_bytes)
       Ok(#(field.lowercase_ascii(name), field.trim_ows(value)))
     }
+
     <<byte, next:bits>>
       if byte >= ascii_zero
       && byte <= ascii_nine

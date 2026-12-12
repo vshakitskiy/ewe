@@ -26,6 +26,7 @@ pub fn error_to_string(error: EncodeError) -> String {
   case error {
     ConnectTunnelUnsupported -> "HTTP/1 CONNECT tunneling is unsupported"
     UnsafeHeader(name) -> "Handler produced an unsafe response header: " <> name
+
     InvalidStatus(status) ->
       "A handler answered with status "
       <> int.to_string(status)
@@ -93,9 +94,17 @@ pub fn encode_response(
       file.release_body(body)
       with_content_length(state, status, keep_alive, 0, NoBody)
     }
+
     connection.Websocket(connection.WebsocketSession(context:, handler:)),
       _status
-    -> switching_protocols(state, status, context, handler)
+    -> {
+      let head =
+        bytes_tree.append(state.header_lines, <<"\r\n">>)
+        |> bytes_tree.prepend(status_line(status))
+
+      Encoded(head, http1.CloseAfterResponse, WebsocketBody(context:, handler:))
+    }
+
     body, 204 | body, 304 -> bodyless(state, status, keep_alive, body)
     body, _status -> encode_body(state, status, keep_alive, version, body)
   }
@@ -132,19 +141,6 @@ fn bodyless(
   Encoded(build_head(state, status, keep_alive, <<>>), keep_alive, NoBody)
 }
 
-fn switching_protocols(
-  state: EncodeState,
-  status: Int,
-  context: websocks.Context,
-  handler: fn(connection.WebsocketConnection) -> connection.Outcome,
-) -> Encoded {
-  let head =
-    bytes_tree.append(state.header_lines, <<"\r\n">>)
-    |> bytes_tree.prepend(status_line(status))
-
-  Encoded(head, http1.CloseAfterResponse, WebsocketBody(context:, handler:))
-}
-
 fn encode_body(
   state: EncodeState,
   status: Int,
@@ -161,6 +157,7 @@ fn encode_body(
         bytes_tree.byte_size(tree),
         InlineBody(tree),
       )
+
     connection.Text(text) ->
       with_content_length(
         state,
@@ -169,8 +166,10 @@ fn encode_body(
         string.byte_size(text),
         InlineBody(bytes_tree.from_string(text)),
       )
+
     connection.Empty ->
       with_content_length(state, status, keep_alive, 0, NoBody)
+
     connection.File(data) ->
       with_content_length(
         state,
@@ -179,6 +178,7 @@ fn encode_body(
         data.length,
         FileBody(data),
       )
+
     connection.Streaming(connection.StreamHandler(handler)) ->
       encode_stream(state, status, keep_alive, version, handler)
     connection.Sse(connection.SseHandler(handler)) ->
@@ -232,10 +232,11 @@ fn encode_stream(
         keep_alive,
         StreamingBody(handler:, framing: http1.ChunkedStream),
       )
+
     parser.Http10 ->
-      close_delimited(
-        state,
-        status,
+      Encoded(
+        build_head(state, status, http1.CloseAfterResponse, <<>>),
+        http1.CloseAfterResponse,
         StreamingBody(handler:, framing: http1.CloseDelimitedStream),
       )
   }
@@ -257,6 +258,7 @@ fn encode_sse(
         keep_alive,
         SseBody(handler:, framing: http1.ChunkedStream),
       )
+
     parser.Http10 ->
       Encoded(
         build_head(state, status, http1.CloseAfterResponse, <<
@@ -268,25 +270,19 @@ fn encode_sse(
   }
 }
 
-fn close_delimited(
-  state: EncodeState,
-  status: Int,
-  body_plan: ResponseBodyPlan,
-) -> Encoded {
-  Encoded(
-    build_head(state, status, http1.CloseAfterResponse, <<>>),
-    http1.CloseAfterResponse,
-    body_plan,
-  )
-}
-
 fn build_head(
   state: EncodeState,
   status: Int,
   keep_alive: http1.KeepAlive,
   framing_headers: BitArray,
 ) -> bytes_tree.BytesTree {
-  append_connection(state.header_lines, keep_alive)
+  let connection_header = case keep_alive {
+    http1.KeepAlive -> <<"connection: keep-alive\r\n">>
+    http1.CloseAfterResponse -> <<"connection: close\r\n">>
+  }
+
+  state.header_lines
+  |> bytes_tree.append(connection_header)
   |> bytes_tree.append(framing_headers)
   |> bytes_tree.append(<<"\r\n">>)
   |> bytes_tree.prepend(status_line(status))
@@ -305,9 +301,11 @@ pub fn frame_stream_chunk(
 ) -> bytes_tree.BytesTree {
   case framing {
     http1.CloseDelimitedStream -> chunk
+
     http1.ChunkedStream ->
       case bytes_tree.byte_size(chunk) {
         0 -> chunk
+
         size ->
           bytes_tree.new()
           |> bytes_tree.append_string(int.to_base16(size))
@@ -324,6 +322,7 @@ pub fn send_chunk(
 ) -> Result(ResponseWriter, socket.SocketError) {
   case chunk {
     <<>> -> Ok(writer)
+
     _chunk ->
       frame_stream_chunk(bytes_tree.from_bit_array(chunk), writer.framing)
       |> write(writer, _)
@@ -341,6 +340,7 @@ pub fn finish_chunk(
         frame_stream_chunk(bytes_tree.from_bit_array(chunk), writer.framing),
         last_chunk,
       )
+
     http1.CloseDelimitedStream -> bytes_tree.from_bit_array(chunk)
   }
 
@@ -421,6 +421,7 @@ fn encode_headers(
     _name, Handshake -> append_header(state, name, value)
     <<"content-type">>, FramingAndSse | <<"cache-control">>, FramingAndSse ->
       Ok(state)
+
     <<"connection">>, _reserved ->
       case field.find_forbidden_response_byte(value) {
         Error(Nil) -> {
@@ -431,8 +432,10 @@ fn encode_headers(
           }
           Ok(EncodeState(..state, keep_alive:))
         }
+
         Ok(_position) -> Error(UnsafeHeader(name))
       }
+
     _name, _reserved -> append_header(state, name, value)
   }
 }
@@ -442,10 +445,10 @@ fn append_header(
   name: String,
   value: String,
 ) -> Result(EncodeState, EncodeError) {
-  case
-    field.find_forbidden_response_byte(name),
-    field.find_forbidden_response_byte(value)
-  {
+  let name_check = field.find_forbidden_response_byte(name)
+  let value_check = field.find_forbidden_response_byte(value)
+
+  case name_check, value_check {
     Error(Nil), Error(Nil) -> {
       let tree =
         bytes_tree.append_string(state.header_lines, name)
@@ -453,20 +456,9 @@ fn append_header(
 
       Ok(EncodeState(..state, header_lines: tree))
     }
+
     _name, _value -> Error(UnsafeHeader(name))
   }
-}
-
-fn append_connection(
-  tree: bytes_tree.BytesTree,
-  keep_alive: http1.KeepAlive,
-) -> bytes_tree.BytesTree {
-  let value = case keep_alive {
-    http1.KeepAlive -> <<"keep-alive">>
-    http1.CloseAfterResponse -> <<"close">>
-  }
-
-  bytes_tree.append(tree, <<"connection: ", value:bits, "\r\n">>)
 }
 
 fn status_line(status: Int) -> BitArray {
@@ -558,10 +550,12 @@ fn refresh_date(
     Ok(stamp), option.Some(CachedDate(date_stamp: cached_stamp, line:))
       if stamp == cached_stamp
     -> #(line, cache)
+
     Ok(stamp), _cache -> {
       let line = date_line(date_at(stamp))
       #(line, option.Some(CachedDate(date_stamp: stamp, line:)))
     }
+
     Error(Nil), _cache -> #(date_line(date()), option.None)
   }
 }

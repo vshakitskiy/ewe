@@ -34,7 +34,7 @@ pub opaque type State {
     phase: ReceivePhase,
     shutdown: ShutdownState,
     buffer: BitArray,
-    output: List(Segment),
+    output: List(OutputOperation),
     queued_wire_bytes: Int,
     options: http2.Options,
     settings_acknowledged: Bool,
@@ -72,7 +72,7 @@ type ReceivePhase {
 type FieldBlock {
   FieldBlock(
     stream_id: Int,
-    purpose: Purpose,
+    purpose: FieldBlockPurpose,
     end_stream: Bool,
     dependency: option.Option(Int),
     fragments: BitArray,
@@ -80,13 +80,13 @@ type FieldBlock {
   )
 }
 
-type Purpose {
+type FieldBlockPurpose {
   OpensRequest
   Trailers
   ClosedStream
 }
 
-type Segment {
+type OutputOperation {
   WireBytes(bytes_tree.BytesTree)
   SendFile(descriptor: connection.FileDescriptor, offset: Int, length: Int)
   CloseFile(connection.FileDescriptor)
@@ -138,18 +138,18 @@ type ResetBudget {
   ResetBudget(window_start: Int, count: Int)
 }
 
-type Halt {
-  Fail(state: State, error: frame.ErrorCode)
-  Quit(state: State)
+type ConnectionStop {
+  SendGoawayAndStop(state: State, error: frame.ErrorCode)
+  StopWithoutGoaway(state: State)
 }
 
 const max_stream_id = 2_147_483_647
 
-const remembered_resets = 100
+const recent_reset_limit = 100
 
 const worker_grace_ms = 5000
 
-const transmit_budget_bytes = 1_048_576
+const data_frame_budget_bytes = 1_048_576
 
 const write_batch_threshold_bytes = 262_144
 
@@ -214,13 +214,11 @@ pub fn start(
     connection.Http2IdleTimeout,
   )
 
-  state
-  |> queue_wire_bytes(
-    frame.encode(frame.Settings(ack: False, settings: settings(options))),
-  )
+  frame.encode(frame.Settings(ack: False, settings: settings(options)))
+  |> queue_wire_bytes(state, _)
   |> open_connection_window
   |> receive_bytes(rest)
-  |> finish_connection_turn(connection)
+  |> apply_connection_result(connection)
 }
 
 fn settings(options: http2.Options) -> List(frame.Setting) {
@@ -240,9 +238,13 @@ fn open_connection_window(state: State) -> State {
   let increment = connection_window(state.options) - state.recv_window
 
   case increment > 0 {
-    True ->
+    True -> {
+      let window_update = frame.encode(frame.WindowUpdate(0, increment))
+
       State(..state, recv_window: state.recv_window + increment)
-      |> queue_wire_bytes(frame.encode(frame.WindowUpdate(0, increment)))
+      |> queue_wire_bytes(window_update)
+    }
+
     False -> state
   }
 }
@@ -252,7 +254,7 @@ pub fn handle_message(
   message: tup.Message(connection.ConnectionMessage),
   connection: tup.Connection,
 ) -> Next {
-  case message {
+  let result = case message {
     tup.Incoming(bytes) -> receive_bytes(state, bytes)
     tup.User(connection.Http2Command(command)) ->
       Ok(handle_command(state, command))
@@ -260,29 +262,32 @@ pub fn handle_message(
       Ok(receive_response(state, stream_id, response))
     tup.User(connection.Http2Exit(exit)) -> handle_exit(state, exit)
     tup.User(connection.Http2HandshakeTimeout) -> handshake_timeout(state)
-    tup.User(connection.Http2Resume) -> Ok(State(..state, resuming: False))
+    tup.User(connection.Http2ResumeOutput) ->
+      Ok(State(..state, resuming: False))
     tup.User(connection.Http2KillWorker(pid)) -> Ok(kill_worker(state, pid))
     tup.User(connection.Http2IdleTimeout) -> idle_timeout(state)
     tup.User(connection.IdleTimeout) -> Ok(state)
-    tup.User(connection.Http2DrainTimeout) -> Error(Quit(state))
+    tup.User(connection.Http2DrainTimeout) -> Error(StopWithoutGoaway(state))
   }
-  |> finish_connection_turn(connection)
+
+  apply_connection_result(result, connection)
 }
 
-fn finish_connection_turn(
-  result: Result(State, Halt),
+fn apply_connection_result(
+  result: Result(State, ConnectionStop),
   connection: tup.Connection,
 ) -> Next {
   case result {
     Ok(state) -> {
-      let state = transmit(state, transmit_budget_bytes)
+      let state = queue_ready_data_frames(state, data_frame_budget_bytes)
       let finished = case state.shutdown {
         Draining(..) -> dict.is_empty(state.streams)
         Serving | AwaitingShutdownPingAck -> False
       }
 
-      case !finished && hold_output(state) {
-        True -> Continue(resume_later(state))
+      case !finished && should_batch_output(state) {
+        True -> Continue(schedule_output_resume(state))
+
         False ->
           case flush_output(state, connection) {
             Ok(state) if !finished -> Continue(state)
@@ -291,60 +296,67 @@ fn finish_connection_turn(
           }
       }
     }
-    Error(Fail(state:, error:)) -> {
+
+    Error(SendGoawayAndStop(state:, error:)) -> {
       let last_stream_id = case state.shutdown {
         Draining(goaway_last_stream_id:) -> goaway_last_stream_id
         Serving | AwaitingShutdownPingAck -> state.highest_seen_stream_id
       }
+
       let state =
-        queue_wire_bytes(
-          state,
-          frame.encode(frame.Goaway(last_stream_id:, error:, debug: <<>>)),
-        )
+        frame.encode(frame.Goaway(last_stream_id:, error:, debug: <<>>))
+        |> queue_wire_bytes(state, _)
+
       let _written = flush_output(state, connection)
       stop_connection(state)
     }
-    Error(Quit(state:)) -> stop_connection(state)
+
+    Error(StopWithoutGoaway(state:)) -> stop_connection(state)
   }
 }
 
-fn receive_bytes(state: State, bytes: BitArray) -> Result(State, Halt) {
-  State(
-    ..state,
-    buffer: connection.append_buffer(state.buffer, bytes),
-    last_activity: monotonic_ms(),
-  )
-  |> process_frames
+fn receive_bytes(
+  state: State,
+  bytes: BitArray,
+) -> Result(State, ConnectionStop) {
+  let buffer = connection.append_buffer(state.buffer, bytes)
+  process_frames(State(..state, buffer:, last_activity: monotonic_ms()))
 }
 
-fn process_frames(state: State) -> Result(State, Halt) {
+fn process_frames(state: State) -> Result(State, ConnectionStop) {
   case frame.decode(state.buffer, state.options.max_frame_size) {
     frame.Decoded(frame:, rest:) ->
       case handle_frame(State(..state, buffer: rest), frame) {
         Ok(state) -> process_frames(state)
-        Error(halt) -> Error(halt)
+        Error(stop) -> Error(stop)
       }
+
     frame.StreamError(stream_id:, error:, rest:) ->
       case stream_error(State(..state, buffer: rest), stream_id, error) {
         Ok(state) -> process_frames(state)
-        Error(halt) -> Error(halt)
+        Error(stop) -> Error(stop)
       }
-    frame.ConnectionError(error) -> Error(Fail(state, error))
+
+    frame.ConnectionError(error) -> Error(SendGoawayAndStop(state, error))
     frame.NeedMoreData -> Ok(state)
   }
 }
 
-fn handle_frame(state: State, received: frame.Frame) -> Result(State, Halt) {
+fn handle_frame(
+  state: State,
+  received: frame.Frame,
+) -> Result(State, ConnectionStop) {
   case state.phase, received {
     AwaitingSettings, frame.Settings(ack: False, settings:) ->
       apply_settings(State(..state, phase: AwaitingFrame), settings)
-    AwaitingSettings, _frame -> Error(Fail(state, frame.ProtocolError))
+    AwaitingSettings, _frame ->
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
     AwaitingContinuation(block),
       frame.Continuation(stream_id:, end_headers:, fragment:)
       if stream_id == block.stream_id
     -> continue_field_block(state, block, end_headers, fragment)
     AwaitingContinuation(_block), _frame ->
-      Error(Fail(state, frame.ProtocolError))
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
     AwaitingFrame,
       frame.Data(
         stream_id:,
@@ -353,6 +365,7 @@ fn handle_frame(state: State, received: frame.Frame) -> Result(State, Halt) {
         payload_length: flow_control_bytes,
       )
     -> receive_data(state, stream_id, end_stream, data, flow_control_bytes)
+
     AwaitingFrame,
       frame.Headers(
         stream_id:,
@@ -370,6 +383,7 @@ fn handle_frame(state: State, received: frame.Frame) -> Result(State, Halt) {
         dependency,
         fragment,
       )
+
     AwaitingFrame, frame.Priority(stream_id:, dependency:) ->
       receive_priority(state, stream_id, dependency)
     AwaitingFrame, frame.RstStream(stream_id:, error: _error) ->
@@ -379,7 +393,7 @@ fn handle_frame(state: State, received: frame.Frame) -> Result(State, Halt) {
     AwaitingFrame, frame.Settings(ack: True, settings: _settings) ->
       Ok(receive_settings_ack(state))
     AwaitingFrame, frame.PushPromise(..) ->
-      Error(Fail(state, frame.ProtocolError))
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
     AwaitingFrame, frame.Ping(ack: False, data:) ->
       Ok(queue_wire_bytes(state, frame.encode(frame.Ping(ack: True, data:))))
     AwaitingFrame, frame.Ping(ack: True, data:) ->
@@ -390,20 +404,21 @@ fn handle_frame(state: State, received: frame.Frame) -> Result(State, Halt) {
     AwaitingFrame, frame.WindowUpdate(stream_id:, increment:) ->
       receive_window_update(state, stream_id, increment)
     AwaitingFrame, frame.Continuation(..) ->
-      Error(Fail(state, frame.ProtocolError))
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
     AwaitingFrame, frame.Unknown(..) -> Ok(state)
   }
 }
 
-type Lookup {
-  Open(Stream)
+type StreamIdState {
+  Tracked(Stream)
   Idle
   Closed
 }
 
-fn lookup(state: State, stream_id: Int) -> Lookup {
+fn classify_stream_id(state: State, stream_id: Int) -> StreamIdState {
   case dict.get(state.streams, stream_id) {
-    Ok(stream) -> Open(stream)
+    Ok(stream) -> Tracked(stream)
+
     Error(Nil) ->
       case stream_id % 2 == 1 && stream_id <= state.highest_seen_stream_id {
         True -> Closed
@@ -418,10 +433,11 @@ fn receive_data(
   end_stream: Bool,
   data: BitArray,
   flow_control_bytes: Int,
-) -> Result(State, Halt) {
-  case lookup(state, stream_id) {
-    Idle -> Error(Fail(state, frame.ProtocolError))
-    Open(stream) -> {
+) -> Result(State, ConnectionStop) {
+  case classify_stream_id(state, stream_id) {
+    Idle -> Error(SendGoawayAndStop(state, frame.ProtocolError))
+
+    Tracked(stream) -> {
       use state <- result.try(consume_connection_window(
         state,
         flow_control_bytes,
@@ -435,6 +451,7 @@ fn receive_data(
         flow_control_bytes,
       )
     }
+
     Closed -> {
       use state <- result.try(consume_connection_window(
         state,
@@ -448,21 +465,25 @@ fn receive_data(
 fn consume_connection_window(
   state: State,
   flow_control_bytes: Int,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   case flow_control_bytes > state.recv_window {
-    True -> Error(Fail(state, frame.FlowControlError))
+    True -> Error(SendGoawayAndStop(state, frame.FlowControlError))
+
     False -> {
       let recv_window = state.recv_window - flow_control_bytes
       let target = connection_window(state.options)
 
       case recv_window <= target / 2 {
         False -> Ok(State(..state, recv_window:))
-        True ->
+
+        True -> {
+          let window_update =
+            frame.encode(frame.WindowUpdate(0, target - recv_window))
+
           State(..state, recv_window: target)
-          |> queue_wire_bytes(
-            frame.encode(frame.WindowUpdate(0, target - recv_window)),
-          )
+          |> queue_wire_bytes(window_update)
           |> Ok
+        }
       }
     }
   }
@@ -470,11 +491,11 @@ fn consume_connection_window(
 
 fn connection_window(options: http2.Options) -> Int {
   case options.max_concurrent_streams {
-    Some(limit) ->
-      int.min(
-        limit * options.recv_window_high_water_mark,
-        frame.max_window_size,
-      )
+    Some(limit) -> {
+      let connection_limit = limit * options.recv_window_high_water_mark
+      int.min(connection_limit, frame.max_window_size)
+    }
+
     None -> frame.max_window_size
   }
 }
@@ -486,7 +507,7 @@ fn receive_stream_data(
   end_stream: Bool,
   data: BitArray,
   flow_control_bytes: Int,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   let received_body_bytes =
     stream.received_body_bytes + bit_array.byte_size(data)
 
@@ -495,15 +516,18 @@ fn receive_stream_data(
       stream_error(state, stream_id, frame.StreamClosed)
     Receiving if flow_control_bytes > stream.recv_window ->
       stream_error(state, stream_id, frame.FlowControlError)
-    Receiving ->
-      case
+
+    Receiving -> {
+      let length_mismatch =
         content_length_mismatch(
           stream.content_length,
           received_body_bytes,
           end_stream,
         )
-      {
+
+      case length_mismatch {
         True -> stream_error(state, stream_id, frame.ProtocolError)
+
         False ->
           Stream(
             ..stream,
@@ -517,9 +541,10 @@ fn receive_stream_data(
               + bit_array.byte_size(data),
             received_body_bytes:,
           )
-          |> feed_reader(state, stream_id, _)
+          |> reply_to_body_reader(state, stream_id, _)
           |> Ok
       }
+    }
   }
 }
 
@@ -534,7 +559,7 @@ fn content_length_mismatch(
   }
 }
 
-fn feed_reader(state: State, stream_id: Int, stream: Stream) -> State {
+fn reply_to_body_reader(state: State, stream_id: Int, stream: Stream) -> State {
   let stream = case stream.reader, body_event(stream) {
     Some(reader), Some(#(event, inbound)) -> {
       process.send(reader, event)
@@ -546,11 +571,12 @@ fn feed_reader(state: State, stream_id: Int, stream: Stream) -> State {
         unread_body_bytes: 0,
       )
     }
+
     Some(_reader), None | None, _event -> stream
   }
 
   let #(state, stream) = refill_stream_window(state, stream_id, stream)
-  settle_stream(state, stream_id, stream)
+  update_or_remove_stream(state, stream_id, stream)
 }
 
 fn body_event(
@@ -558,13 +584,16 @@ fn body_event(
 ) -> option.Option(#(http2.BodyEvent, InboundState)) {
   case stream.unread_body_bytes, stream.inbound {
     0, Receiving -> None
+
     _size, Receiving ->
       Some(#(
         http2.ChunkEvent(bytes_tree.to_bit_array(stream.unread)),
         Receiving,
       ))
+
     0, EndStreamReceived | _size, InputDelivered ->
       Some(#(http2.DoneEvent(stream.trailers), InputDelivered))
+
     _size, EndStreamReceived ->
       Some(#(
         http2.LastChunkEvent(
@@ -595,6 +624,7 @@ fn refill_stream_window(
       ),
       Stream(..stream, recv_window: target),
     )
+
     False -> #(state, stream)
   }
 }
@@ -606,11 +636,11 @@ fn begin_field_block(
   end_headers: Bool,
   dependency: option.Option(Int),
   fragment: BitArray,
-) -> Result(State, Halt) {
-  let purpose = case lookup(state, stream_id) {
+) -> Result(State, ConnectionStop) {
+  let purpose = case classify_stream_id(state, stream_id) {
     Idle if stream_id % 2 == 1 -> Ok(OpensRequest)
-    Idle -> Error(Fail(state, frame.ProtocolError))
-    Open(_stream) -> Ok(Trailers)
+    Idle -> Error(SendGoawayAndStop(state, frame.ProtocolError))
+    Tracked(_stream) -> Ok(Trailers)
     Closed -> Ok(ClosedStream)
   }
   use purpose <- result.try(purpose)
@@ -643,7 +673,7 @@ fn continue_field_block(
   block: FieldBlock,
   end_headers: Bool,
   fragment: BitArray,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   let block = FieldBlock(..block, continuations: block.continuations + 1)
   extend_field_block(
     State(..state, phase: AwaitingFrame),
@@ -658,15 +688,17 @@ fn extend_field_block(
   block: FieldBlock,
   end_headers: Bool,
   fragment: BitArray,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   let block =
     FieldBlock(..block, fragments: <<block.fragments:bits, fragment:bits>>)
 
-  case
+  let field_block_limit_exceeded =
     bit_array.byte_size(block.fragments) > state.options.max_header_block_bytes
     || block.continuations > state.options.max_continuation_frames
-  {
-    True -> Error(Fail(state, frame.EnhanceYourCalm))
+
+  case field_block_limit_exceeded {
+    True -> Error(SendGoawayAndStop(state, frame.EnhanceYourCalm))
+
     False ->
       case end_headers {
         False -> Ok(State(..state, phase: AwaitingContinuation(block)))
@@ -678,7 +710,7 @@ fn extend_field_block(
 fn complete_field_block(
   state: State,
   block: FieldBlock,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   use #(state, fields, size) <- result.try(decode_field_block(
     state,
     block.fragments,
@@ -703,23 +735,26 @@ fn complete_field_block(
 fn decode_field_block(
   state: State,
   block: BitArray,
-) -> Result(#(State, List(#(BitArray, BitArray)), Int), Halt) {
+) -> Result(#(State, List(#(BitArray, BitArray)), Int), ConnectionStop) {
   case alpacki.decode_header_block(block, state.decoder) {
     Ok(alpacki.DecodedHeaderBlock(
       headers:,
       decoded_size:,
       dynamic_table:,
       remaining: <<>>,
-    )) ->
-      case
+    )) -> {
+      let table_limit_exceeded =
         alpacki.dynamic_max_size(dynamic_table) > state.decoder_table_size_limit
-      {
-        True -> Error(Fail(state, frame.CompressionError))
+
+      case table_limit_exceeded {
+        True -> Error(SendGoawayAndStop(state, frame.CompressionError))
         False ->
           Ok(#(State(..state, decoder: dynamic_table), headers, decoded_size))
       }
+    }
+
     Ok(alpacki.DecodedHeaderBlock(..)) | Error(_error) ->
-      Error(Fail(state, frame.CompressionError))
+      Error(SendGoawayAndStop(state, frame.CompressionError))
   }
 }
 
@@ -728,7 +763,7 @@ fn admit_stream(
   block: FieldBlock,
   fields: List(#(BitArray, BitArray)),
   oversized: Bool,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   let stream_id = block.stream_id
   let refused = case state.shutdown, state.options.max_concurrent_streams {
     Draining(goaway_last_stream_id:), _limit ->
@@ -740,7 +775,12 @@ fn admit_stream(
 
   case refused, oversized {
     True, _oversized -> Ok(reset_stream(state, stream_id, frame.RefusedStream))
-    False, True -> Ok(answer_early(state, stream_id, block.end_stream, 431))
+
+    False, True -> {
+      let stream = new_stream(state, block.end_stream, None)
+      Ok(queue_response(state, stream_id, stream, 431, [], [], Omitted))
+    }
+
     False, False -> start_request(state, block, fields)
   }
 }
@@ -749,16 +789,18 @@ fn start_request(
   state: State,
   block: FieldBlock,
   fields: List(#(BitArray, BitArray)),
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   let stream_id = block.stream_id
 
-  case
+  let parsed_request =
     parser.parse_request_fields(fields, state.scheme, state.options.websocket)
-  {
+
+  case parsed_request {
     Error(_malformed) -> Ok(reset_stream(state, stream_id, frame.ProtocolError))
     Ok(parser.DecodedRequest(content_length: Some(length), ..))
       if block.end_stream && length != 0
     -> Ok(reset_stream(state, stream_id, frame.ProtocolError))
+
     Ok(parser.DecodedRequest(request:, content_length:, protocol:)) -> {
       let request =
         http2.RequestStream(
@@ -830,29 +872,18 @@ fn new_stream(
   )
 }
 
-fn answer_early(
-  state: State,
-  stream_id: Int,
-  end_stream: Bool,
-  status: Int,
-) -> State {
-  let stream = new_stream(state, end_stream, None)
-  send_response(state, stream_id, stream, status, [], [], Omitted)
-}
-
 fn receive_trailers(
   state: State,
   block: FieldBlock,
   fields: List(#(BitArray, BitArray)),
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   case dict.get(state.streams, block.stream_id) {
     Error(Nil) -> closed_stream_headers(state, block.stream_id)
-    Ok(stream) ->
-      case
-        stream.inbound,
-        block.end_stream,
-        parser.parse_trailer_fields(fields)
-      {
+
+    Ok(stream) -> {
+      let parsed_trailers = parser.parse_trailer_fields(fields)
+
+      case stream.inbound, block.end_stream, parsed_trailers {
         EndStreamReceived, _end_stream, _trailers
         | InputDelivered, _end_stream, _trailers
         -> stream_error(state, block.stream_id, frame.StreamClosed)
@@ -860,35 +891,46 @@ fn receive_trailers(
           stream_error(state, block.stream_id, frame.ProtocolError)
         Receiving, True, Error(_malformed) ->
           stream_error(state, block.stream_id, frame.ProtocolError)
-        Receiving, True, Ok(trailers) ->
-          case
+
+        Receiving, True, Ok(trailers) -> {
+          let length_mismatch =
             content_length_mismatch(
               stream.content_length,
               stream.received_body_bytes,
               True,
             )
-          {
+
+          case length_mismatch {
             True -> stream_error(state, block.stream_id, frame.ProtocolError)
+
             False ->
               Stream(..stream, inbound: EndStreamReceived, trailers:)
-              |> feed_reader(state, block.stream_id, _)
+              |> reply_to_body_reader(state, block.stream_id, _)
               |> Ok
           }
+        }
       }
+    }
   }
 }
 
-fn closed_stream_data(state: State, stream_id: Int) -> Result(State, Halt) {
+fn closed_stream_data(
+  state: State,
+  stream_id: Int,
+) -> Result(State, ConnectionStop) {
   case list.contains(state.reset_streams, stream_id) {
     True -> Ok(state)
     False -> Ok(reset_stream(state, stream_id, frame.StreamClosed))
   }
 }
 
-fn closed_stream_headers(state: State, stream_id: Int) -> Result(State, Halt) {
+fn closed_stream_headers(
+  state: State,
+  stream_id: Int,
+) -> Result(State, ConnectionStop) {
   case list.contains(state.reset_streams, stream_id) {
     True -> Ok(state)
-    False -> Error(Fail(state, frame.ProtocolError))
+    False -> Error(SendGoawayAndStop(state, frame.ProtocolError))
   }
 }
 
@@ -896,18 +938,22 @@ fn receive_priority(
   state: State,
   stream_id: Int,
   dependency: Int,
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   case dependency == stream_id {
     True -> stream_error(state, stream_id, frame.ProtocolError)
     False -> Ok(state)
   }
 }
 
-fn receive_rst_stream(state: State, stream_id: Int) -> Result(State, Halt) {
-  case lookup(state, stream_id) {
-    Idle -> Error(Fail(state, frame.ProtocolError))
+fn receive_rst_stream(
+  state: State,
+  stream_id: Int,
+) -> Result(State, ConnectionStop) {
+  case classify_stream_id(state, stream_id) {
+    Idle -> Error(SendGoawayAndStop(state, frame.ProtocolError))
     Closed -> Ok(state)
-    Open(stream) -> {
+
+    Tracked(stream) -> {
       use state <- result.map(count_reset(state, stream))
       remove_stream(state, stream_id, stream)
     }
@@ -918,24 +964,29 @@ fn receive_window_update(
   state: State,
   stream_id: Int,
   increment: Int,
-) -> Result(State, Halt) {
-  case stream_id, increment, lookup(state, stream_id) {
-    0, 0, _lookup -> Error(Fail(state, frame.ProtocolError))
-    0, _increment, _lookup ->
+) -> Result(State, ConnectionStop) {
+  case stream_id, increment, classify_stream_id(state, stream_id) {
+    0, 0, _stream_state -> Error(SendGoawayAndStop(state, frame.ProtocolError))
+
+    0, _increment, _stream_state ->
       case state.send_window + increment > frame.max_window_size {
-        True -> Error(Fail(state, frame.FlowControlError))
+        True -> Error(SendGoawayAndStop(state, frame.FlowControlError))
         False -> Ok(State(..state, send_window: state.send_window + increment))
       }
-    _stream_id, _increment, Idle -> Error(Fail(state, frame.ProtocolError))
+
+    _stream_id, _increment, Idle ->
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
     _stream_id, _increment, Closed -> Ok(state)
-    _stream_id, 0, Open(_stream) ->
+    _stream_id, 0, Tracked(_stream) ->
       stream_error(state, stream_id, frame.ProtocolError)
-    _stream_id, _increment, Open(stream) ->
+
+    _stream_id, _increment, Tracked(stream) ->
       case stream.send_window + increment > frame.max_window_size {
         True -> stream_error(state, stream_id, frame.FlowControlError)
+
         False ->
           Stream(..stream, send_window: stream.send_window + increment)
-          |> schedule(state, stream_id, _)
+          |> schedule_stream_if_sendable(state, stream_id, _)
           |> Ok
       }
   }
@@ -944,24 +995,29 @@ fn receive_window_update(
 fn apply_settings(
   state: State,
   settings: List(frame.Setting),
-) -> Result(State, Halt) {
+) -> Result(State, ConnectionStop) {
   use state <- result.map(list.try_fold(settings, state, apply_setting))
   queue_wire_bytes(state, frame.encode(frame.Settings(ack: True, settings: [])))
 }
 
-fn apply_setting(state: State, setting: frame.Setting) -> Result(State, Halt) {
+fn apply_setting(
+  state: State,
+  setting: frame.Setting,
+) -> Result(State, ConnectionStop) {
   case setting {
     frame.HeaderTableSize(size) -> {
       let size = int.min(size, frame.default_header_table_size)
 
       case size == alpacki.dynamic_max_size(state.encoder) {
         True -> Ok(state)
+
         False ->
           Ok(
             State(..state, encoder: alpacki.resize_dynamic(state.encoder, size)),
           )
       }
     }
+
     frame.InitialWindowSize(size) -> change_initial_window(state, size)
     frame.MaxFrameSize(size) -> Ok(State(..state, peer_max_frame_size: size))
     frame.EnablePush(_enabled)
@@ -971,7 +1027,10 @@ fn apply_setting(state: State, setting: frame.Setting) -> Result(State, Halt) {
   }
 }
 
-fn change_initial_window(state: State, size: Int) -> Result(State, Halt) {
+fn change_initial_window(
+  state: State,
+  size: Int,
+) -> Result(State, ConnectionStop) {
   let delta = size - state.peer_initial_window_size
   let state = State(..state, peer_initial_window_size: size)
 
@@ -980,14 +1039,21 @@ fn change_initial_window(state: State, size: Int) -> Result(State, Halt) {
   let send_window = stream.send_window + delta
 
   case send_window > frame.max_window_size {
-    True -> Error(Fail(state, frame.FlowControlError))
-    False -> Ok(schedule(state, stream_id, Stream(..stream, send_window:)))
+    True -> Error(SendGoawayAndStop(state, frame.FlowControlError))
+
+    False ->
+      Ok(schedule_stream_if_sendable(
+        state,
+        stream_id,
+        Stream(..stream, send_window:),
+      ))
   }
 }
 
 fn receive_settings_ack(state: State) -> State {
   case state.settings_acknowledged {
     True -> state
+
     False -> {
       let limit = state.options.header_table_size
       let decoder = case limit < alpacki.dynamic_max_size(state.decoder) {
@@ -1013,38 +1079,42 @@ fn receive_settings_ack(state: State) -> State {
   }
 }
 
-fn handshake_timeout(state: State) -> Result(State, Halt) {
+fn handshake_timeout(state: State) -> Result(State, ConnectionStop) {
   case state.phase, state.settings_acknowledged {
-    AwaitingSettings, _acknowledged -> Error(Fail(state, frame.ProtocolError))
-    _phase, False -> Error(Fail(state, frame.SettingsTimeout))
+    AwaitingSettings, _acknowledged ->
+      Error(SendGoawayAndStop(state, frame.ProtocolError))
+    _phase, False -> Error(SendGoawayAndStop(state, frame.SettingsTimeout))
     _phase, True -> Ok(state)
   }
 }
 
 fn receive_ping_ack(state: State, data: BitArray) -> State {
   case state.shutdown, data == shutdown_ping {
-    AwaitingShutdownPingAck, True -> send_final_goaway(state)
+    AwaitingShutdownPingAck, True -> queue_final_goaway(state)
     _shutdown, _shutdown -> state
   }
 }
 
-fn send_final_goaway(state: State) -> State {
+fn queue_final_goaway(state: State) -> State {
   let last_stream_id = state.highest_seen_stream_id
-
-  State(..state, shutdown: Draining(goaway_last_stream_id: last_stream_id))
-  |> queue_wire_bytes(
+  let goaway =
     frame.encode(
       frame.Goaway(last_stream_id:, error: frame.NoError, debug: <<>>),
-    ),
-  )
+    )
+
+  State(..state, shutdown: Draining(goaway_last_stream_id: last_stream_id))
+  |> queue_wire_bytes(goaway)
 }
 
-fn receive_goaway(state: State, error: frame.ErrorCode) -> Result(State, Halt) {
+fn receive_goaway(
+  state: State,
+  error: frame.ErrorCode,
+) -> Result(State, ConnectionStop) {
   case error, state.shutdown {
     frame.NoError, Draining(..) -> Ok(state)
     frame.NoError, Serving | frame.NoError, AwaitingShutdownPingAck ->
-      Ok(send_final_goaway(state))
-    _error, _shutdown -> Error(Quit(state))
+      Ok(queue_final_goaway(state))
+    _error, _shutdown -> Error(StopWithoutGoaway(state))
   }
 }
 
@@ -1052,11 +1122,12 @@ fn stream_error(
   state: State,
   stream_id: Int,
   error: frame.ErrorCode,
-) -> Result(State, Halt) {
-  case lookup(state, stream_id) {
-    Idle -> Error(Fail(state, error))
+) -> Result(State, ConnectionStop) {
+  case classify_stream_id(state, stream_id) {
+    Idle -> Error(SendGoawayAndStop(state, error))
     Closed -> Ok(reset_stream(state, stream_id, error))
-    Open(stream) -> {
+
+    Tracked(stream) -> {
       use state <- result.map(count_reset(state, stream))
       reset_stream(state, stream_id, error)
     }
@@ -1069,7 +1140,7 @@ fn reset_stream(state: State, stream_id: Int, error: frame.ErrorCode) -> State {
       ..state,
       reset_streams: list.take(
         [stream_id, ..state.reset_streams],
-        remembered_resets,
+        recent_reset_limit,
       ),
     )
     |> queue_wire_bytes(frame.encode(frame.RstStream(stream_id:, error:)))
@@ -1080,9 +1151,10 @@ fn reset_stream(state: State, stream_id: Int, error: frame.ErrorCode) -> State {
   }
 }
 
-fn count_reset(state: State, stream: Stream) -> Result(State, Halt) {
+fn count_reset(state: State, stream: Stream) -> Result(State, ConnectionStop) {
   case stream.worker {
     None -> Ok(state)
+
     Some(_pid) -> {
       let now = monotonic_ms()
       let resets = case
@@ -1093,7 +1165,7 @@ fn count_reset(state: State, stream: Stream) -> Result(State, Halt) {
       }
 
       case resets.count > state.options.rapid_reset_threshold {
-        True -> Error(Fail(state, frame.EnhanceYourCalm))
+        True -> Error(SendGoawayAndStop(state, frame.EnhanceYourCalm))
         False -> Ok(State(..state, resets:))
       }
     }
@@ -1111,6 +1183,7 @@ fn remove_stream(state: State, stream_id: Int, stream: Stream) -> State {
       )
       Nil
     }
+
     None -> Nil
   }
 
@@ -1118,7 +1191,11 @@ fn remove_stream(state: State, stream_id: Int, stream: Stream) -> State {
   |> queue_file_closes(stream.files)
 }
 
-fn settle_stream(state: State, stream_id: Int, stream: Stream) -> State {
+fn update_or_remove_stream(
+  state: State,
+  stream_id: Int,
+  stream: Stream,
+) -> State {
   case stream.outbound, stream.inbound, stream.worker {
     EndStreamQueued, InputDelivered, _worker
     | EndStreamQueued, EndStreamReceived, None
@@ -1139,6 +1216,7 @@ fn receive_response(
   case dict.get(state.streams, stream_id) {
     Ok(Stream(outbound: AwaitingResponse, ..) as stream) ->
       respond(state, stream_id, stream, response)
+
     Ok(_stream) | Error(Nil) -> {
       file.release_body(response.body)
       state
@@ -1151,16 +1229,18 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
     http2.ReadBody(stream_id:, reply_to:) ->
       case dict.get(state.streams, stream_id) {
         Ok(stream) ->
-          feed_reader(
+          reply_to_body_reader(
             state,
             stream_id,
             Stream(..stream, reader: Some(reply_to)),
           )
+
         Error(Nil) -> {
           process.send(reply_to, http2.DoneEvent([]))
           state
         }
       }
+
     http2.WriteHeaders(stream_id:, ack:, status:, headers:, lifecycle_signals:) ->
       case dict.get(state.streams, stream_id) {
         Ok(Stream(outbound: AwaitingResponse, ..) as stream) ->
@@ -1173,8 +1253,10 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
             lifecycle_signals,
             ack,
           )
+
         Ok(_stream) | Error(Nil) -> refuse_write(state, ack)
       }
+
     http2.WriteData(stream_id:, data:, end_stream:, ack:) ->
       case dict.get(state.streams, stream_id) {
         Ok(Stream(outbound: SendingData(outbox), ..) as stream) ->
@@ -1189,8 +1271,10 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
                 end_stream,
                 ack,
               )
+
             True -> refuse_write(state, ack)
           }
+
         Ok(_stream) | Error(Nil) -> refuse_write(state, ack)
       }
   }
@@ -1218,7 +1302,9 @@ fn respond(
       file.release_body(response.body)
       reset_stream(state, stream_id, frame.InternalError)
     }
+
     204 -> no_content(state, stream_id, stream, response, Omitted)
+
     205 ->
       no_content(
         state,
@@ -1227,13 +1313,15 @@ fn respond(
         response,
         content_length(stream, status, Length(0)),
       )
+
     304 -> no_content(state, stream_id, stream, response, Unknown)
     _status if stream.is_head_request ->
       no_content(state, stream_id, stream, response, head_length(response.body))
+
     _status ->
       case open_body(response.body, state.options.file_read_threshold) {
         Ok(#(pieces, size, files)) ->
-          send_response(
+          queue_response(
             state,
             stream_id,
             Stream(..stream, files:),
@@ -1242,12 +1330,13 @@ fn respond(
             pieces,
             content_length(stream, status, Length(size)),
           )
+
         Error(_file_error) -> {
           logging.log(
             logging.Error,
             "Could not open the file of an HTTP/2 response",
           )
-          send_response(state, stream_id, stream, 500, [], [], Length(0))
+          queue_response(state, stream_id, stream, 500, [], [], Length(0))
         }
       }
   }
@@ -1272,7 +1361,7 @@ fn no_content(
   length: ContentLength,
 ) -> State {
   file.release_body(response.body)
-  send_response(
+  queue_response(
     state,
     stream_id,
     stream,
@@ -1308,30 +1397,35 @@ fn open_body(
       let size = bytes_tree.byte_size(tree)
       Ok(#([outbox.Bytes(tree, size)], size, []))
     }
+
     connection.Text(text) -> {
       let size = string.byte_size(text)
       Ok(#([outbox.Bytes(bytes_tree.from_string(text), size)], size, []))
     }
+
     connection.Empty -> Ok(#([], 0, []))
     connection.File(connection.OpenFile(descriptor:, offset:, length:)) ->
       Ok(#([outbox.File(descriptor, offset, length)], length, [descriptor]))
+
     connection.File(connection.PendingFile(path:, offset:, length:))
       if length <= threshold
     -> {
       use bits <- result.map(file.read_range(path, offset, length))
       #([outbox.bytes(bits)], length, [])
     }
+
     connection.File(connection.PendingFile(path:, offset:, length:)) -> {
       use descriptor <- result.map(file.open(path))
       #([outbox.File(descriptor, offset, length)], length, [descriptor])
     }
+
     connection.Streaming(_streaming)
     | connection.Sse(_sse)
     | connection.Websocket(_websocket) -> Ok(#([], 0, []))
   }
 }
 
-fn send_response(
+fn queue_response(
   state: State,
   stream_id: Int,
   stream: Stream,
@@ -1344,38 +1438,34 @@ fn send_response(
     Error(UnsafeHeader(name)) -> {
       log_unsafe_header(name)
 
-      state
-      |> queue_file_closes(stream.files)
-      |> send_response(
-        stream_id,
-        Stream(..stream, files: []),
-        500,
-        [],
-        [],
-        Length(0),
-      )
+      let state = queue_file_closes(state, stream.files)
+      let stream = Stream(..stream, files: [])
+      queue_response(state, stream_id, stream, 500, [], [], Length(0))
     }
+
     Ok(fields) -> {
       let outbox =
         list.fold(pieces, outbox.new(), outbox.push)
         |> outbox.end_input
 
       case outbox.queued_bytes(outbox) {
-        0 ->
+        0 -> {
+          let stream_after_response =
+            Stream(..stream, outbound: EndStreamQueued, files: [])
+
           state
           |> queue_field_block(stream_id, fields, True)
           |> queue_file_closes(stream.files)
-          |> settle_stream(
-            stream_id,
-            Stream(..stream, outbound: EndStreamQueued, files: []),
-          )
-        _size ->
+          |> update_or_remove_stream(stream_id, stream_after_response)
+        }
+
+        _size -> {
+          let sending_stream = Stream(..stream, outbound: SendingData(outbox))
+
           state
           |> queue_field_block(stream_id, fields, False)
-          |> queue_data_frame_or_schedule(
-            stream_id,
-            Stream(..stream, outbound: SendingData(outbox)),
-          )
+          |> queue_data_frame_or_schedule(stream_id, sending_stream)
+        }
       }
     }
   }
@@ -1399,6 +1489,7 @@ fn start_streaming(
       refuse_write(state, ack)
       |> reset_stream(stream_id, frame.InternalError)
     }
+
     Ok(fields) -> {
       process.send(ack, http2.Accepted)
 
@@ -1408,16 +1499,16 @@ fn start_streaming(
           process.send(lifecycle_signals, http2.Draining)
       }
 
-      state
-      |> queue_field_block(stream_id, fields, False)
-      |> settle_stream(
-        stream_id,
+      let stream =
         Stream(
           ..stream,
           outbound: SendingData(outbox.new()),
           lifecycle_signals:,
-        ),
-      )
+        )
+
+      state
+      |> queue_field_block(stream_id, fields, False)
+      |> update_or_remove_stream(stream_id, stream)
     }
   }
 }
@@ -1445,11 +1536,14 @@ fn queue_data(
   }
 
   Stream(..stream, outbound: SendingData(outbox), pending_write_ack: Some(ack))
-  |> release_ack(state.options)
+  |> acknowledge_write_if_ready(state.options)
   |> queue_data_frame_or_schedule(state, stream_id, _)
 }
 
-fn release_ack(stream: Stream, options: http2.Options) -> Stream {
+fn acknowledge_write_if_ready(
+  stream: Stream,
+  options: http2.Options,
+) -> Stream {
   let queued_bytes = case stream.outbound {
     SendingData(outbox) -> outbox.queued_bytes(outbox)
     AwaitingResponse | EndStreamQueued -> 0
@@ -1460,18 +1554,24 @@ fn release_ack(stream: Stream, options: http2.Options) -> Stream {
       process.send(ack, http2.Accepted)
       Stream(..stream, pending_write_ack: None)
     }
+
     Some(_ack) | None -> stream
   }
 }
 
-fn handle_exit(state: State, exit: process.ExitMessage) -> Result(State, Halt) {
+fn handle_exit(
+  state: State,
+  exit: process.ExitMessage,
+) -> Result(State, ConnectionStop) {
   case state.parent == Ok(exit.pid), exit.reason {
     True, process.Abnormal(reason) ->
       case http2.is_shutdown(reason) {
         True -> Ok(begin_shutdown(state))
-        False -> Error(Quit(state))
+        False -> Error(StopWithoutGoaway(state))
       }
-    True, process.Normal | True, process.Killed -> Error(Quit(state))
+
+    True, process.Normal | True, process.Killed ->
+      Error(StopWithoutGoaway(state))
     False, _reason -> Ok(worker_exited(state, exit.pid))
   }
 }
@@ -1479,6 +1579,7 @@ fn handle_exit(state: State, exit: process.ExitMessage) -> Result(State, Halt) {
 fn worker_exited(state: State, pid: process.Pid) -> State {
   case dict.get(state.workers, pid) {
     Error(Nil) -> state
+
     Ok(stream_id) -> {
       let state = State(..state, workers: dict.delete(state.workers, pid))
 
@@ -1501,9 +1602,10 @@ fn worker_exited(state: State, pid: process.Pid) -> State {
             True, True -> abort_stream(state, stream_id, stream, frame.Cancel)
             True, False ->
               abort_stream(state, stream_id, stream, frame.InternalError)
-            False, _tunnel -> settle_stream(state, stream_id, stream)
+            False, _tunnel -> update_or_remove_stream(state, stream_id, stream)
           }
         }
+
         Ok(_stream) | Error(Nil) -> state
       }
     }
@@ -1528,13 +1630,18 @@ fn kill_worker(state: State, pid: process.Pid) -> State {
   state
 }
 
-fn schedule(state: State, stream_id: Int, stream: Stream) -> State {
+fn schedule_stream_if_sendable(
+  state: State,
+  stream_id: Int,
+  stream: Stream,
+) -> State {
   let sendable = case stream.outbound {
     SendingData(outbox) ->
       case outbox.queued_bytes(outbox) {
         0 -> outbox.is_input_ended(outbox)
         _size -> stream.send_window > 0
       }
+
     AwaitingResponse | EndStreamQueued -> False
   }
 
@@ -1549,7 +1656,8 @@ fn schedule(state: State, stream_id: Int, stream: Stream) -> State {
           Stream(..stream, scheduled: True),
         ),
       )
-    False -> settle_stream(state, stream_id, stream)
+
+    False -> update_or_remove_stream(state, stream_id, stream)
   }
 }
 
@@ -1562,16 +1670,19 @@ fn queue_data_frame_or_schedule(
     True, SendingData(outbox) ->
       case queue_data_frame(state, stream_id, stream, outbox) {
         Processed(state, _size) -> state
-        ConnectionBlocked | StreamBlocked -> schedule(state, stream_id, stream)
+        ConnectionBlocked | StreamBlocked ->
+          schedule_stream_if_sendable(state, stream_id, stream)
       }
-    _ready, _outbound -> schedule(state, stream_id, stream)
+
+    _ready, _outbound -> schedule_stream_if_sendable(state, stream_id, stream)
   }
 }
 
-fn transmit(state: State, budget: Int) -> State {
+fn queue_ready_data_frames(state: State, budget: Int) -> State {
   case budget <= 0, queue.pop(state.ready_stream_ids) {
     _exhausted, Error(Nil) -> state
-    True, Ok(_ready) -> resume_later(state)
+    True, Ok(_ready) -> schedule_output_resume(state)
+
     False, Ok(#(stream_id, ready_stream_ids)) -> {
       let state = State(..state, ready_stream_ids:)
 
@@ -1580,7 +1691,9 @@ fn transmit(state: State, budget: Int) -> State {
           let stream = Stream(..stream, scheduled: False)
 
           case queue_data_frame(state, stream_id, stream, outbox) {
-            Processed(state, size) -> transmit(state, budget - size)
+            Processed(state, size) ->
+              queue_ready_data_frames(state, budget - size)
+
             ConnectionBlocked ->
               State(
                 ..state,
@@ -1594,15 +1707,17 @@ fn transmit(state: State, budget: Int) -> State {
                   Stream(..stream, scheduled: True),
                 ),
               )
+
             StreamBlocked ->
               State(
                 ..state,
                 streams: dict.insert(state.streams, stream_id, stream),
               )
-              |> transmit(budget)
+              |> queue_ready_data_frames(budget)
           }
         }
-        Ok(_stream) | Error(Nil) -> transmit(state, budget)
+
+        Ok(_stream) | Error(Nil) -> queue_ready_data_frames(state, budget)
       }
     }
   }
@@ -1629,11 +1744,13 @@ fn queue_data_frame(
     0, True ->
       state
       |> queue_wire_bytes(frame.data_header(stream_id, True, 0))
-      |> finish_response(stream_id, stream)
+      |> mark_response_end_queued(stream_id, stream)
       |> Processed(0)
+
     0, False -> StreamBlocked
     _size, _finished if stream.send_window <= 0 -> StreamBlocked
     _size, _finished if limit <= 0 -> ConnectionBlocked
+
     _size, _finished ->
       case outbox.take(outbox, limit, file.read) {
         Error(_file_error) -> {
@@ -1646,6 +1763,7 @@ fn queue_data_frame(
             0,
           )
         }
+
         Ok(#(piece, last, outbox)) -> {
           let size = outbox.piece_size(piece)
           let state =
@@ -1658,43 +1776,50 @@ fn queue_data_frame(
               outbound: SendingData(outbox),
               send_window: stream.send_window - size,
             )
-            |> release_ack(state.options)
+            |> acknowledge_write_if_ready(state.options)
 
-          case last {
-            True -> finish_response(state, stream_id, stream)
-            False -> schedule(state, stream_id, stream)
+          let state = case last {
+            True -> mark_response_end_queued(state, stream_id, stream)
+            False -> schedule_stream_if_sendable(state, stream_id, stream)
           }
-          |> Processed(size)
+
+          Processed(state, size)
         }
       }
   }
 }
 
-fn finish_response(state: State, stream_id: Int, stream: Stream) -> State {
-  state
-  |> queue_file_closes(stream.files)
-  |> settle_stream(
-    stream_id,
+fn mark_response_end_queued(
+  state: State,
+  stream_id: Int,
+  stream: Stream,
+) -> State {
+  let files = stream.files
+  let stream =
     Stream(
       ..stream,
       outbound: EndStreamQueued,
       files: [],
       pending_write_ack: None,
-    ),
-  )
+    )
+
+  state
+  |> queue_file_closes(files)
+  |> update_or_remove_stream(stream_id, stream)
 }
 
-fn hold_output(state: State) -> Bool {
+fn should_batch_output(state: State) -> Bool {
   state.queued_wire_bytes > 0
   && state.queued_wire_bytes < write_batch_threshold_bytes
   && message_queue_length() > 0
 }
 
-fn resume_later(state: State) -> State {
+fn schedule_output_resume(state: State) -> State {
   case state.resuming {
     True -> state
+
     False -> {
-      process.send(state.connection_messages, connection.Http2Resume)
+      process.send(state.connection_messages, connection.Http2ResumeOutput)
       State(..state, resuming: True)
     }
   }
@@ -1730,15 +1855,17 @@ pub fn response_fields(
         | "content-length", Length(_length)
         | "content-length", Omitted
         -> Ok(fields)
-        name, _length ->
-          case
-            field.find_forbidden_response_byte(name),
-            field.find_forbidden_response_byte(header.1)
-          {
+
+        name, _length -> {
+          let name_check = field.find_forbidden_response_byte(name)
+          let value_check = field.find_forbidden_response_byte(header.1)
+
+          case name_check, value_check {
             Error(Nil), Error(Nil) ->
               Ok([response_field(name, header.1), ..fields])
             _name, _value -> Error(UnsafeHeader(name))
           }
+        }
       }
     }),
   )
@@ -1750,6 +1877,7 @@ pub fn response_fields(
       response_field("content-length", int.to_string(length)),
       ..fields
     ]
+
     Unknown | Omitted -> fields
   }
 
@@ -1818,6 +1946,7 @@ fn queue_field_block(
       )):bits,
       continuation_frames(stream_id, rest, max_frame_size):bits,
     >>
+
     _block ->
       frame.encode(frame.Headers(
         stream_id:,
@@ -1841,6 +1970,7 @@ fn continuation_frames(
       frame.encode(frame.Continuation(stream_id:, end_headers: False, fragment:)):bits,
       continuation_frames(stream_id, rest, max_frame_size):bits,
     >>
+
     _block ->
       frame.encode(frame.Continuation(
         stream_id:,
@@ -1856,6 +1986,7 @@ fn queue_wire_bytes(state: State, bits: BitArray) -> State {
       WireBytes(bytes_tree.append(frames, bits)),
       ..output
     ]
+
     output -> [WireBytes(bytes_tree.from_bit_array(bits)), ..output]
   }
 
@@ -1872,7 +2003,9 @@ fn queue_payload(state: State, piece: outbox.Piece) -> State {
       [WireBytes(bytes_tree.append_tree(frames, bytes)), ..output],
       size,
     )
+
     outbox.Bytes(bytes:, size:), output -> #([WireBytes(bytes), ..output], size)
+
     outbox.File(descriptor:, offset:, length:), output -> #(
       [SendFile(descriptor:, offset:, length:), ..output],
       length,
@@ -1901,8 +2034,8 @@ fn flush_output(
   let #(transport, socket) = tup.socket(connection)
 
   list.reverse(state.output)
-  |> list.try_each(fn(segment) {
-    case segment {
+  |> list.try_each(fn(operation) {
+    case operation {
       WireBytes(frames) ->
         tup.send(connection, frames) |> result.replace_error(Nil)
       SendFile(descriptor:, offset:, length:) ->
@@ -1917,6 +2050,7 @@ fn flush_output(
 fn begin_shutdown(state: State) -> State {
   case state.shutdown {
     AwaitingShutdownPingAck | Draining(..) -> state
+
     Serving -> {
       dict.each(state.streams, fn(_stream_id, stream) {
         case stream.lifecycle_signals {
@@ -1932,30 +2066,31 @@ fn begin_shutdown(state: State) -> State {
         connection.Http2DrainTimeout,
       )
 
-      State(..state, shutdown: AwaitingShutdownPingAck)
-      |> queue_wire_bytes(
+      let goaway =
         frame.encode(
           frame.Goaway(
             last_stream_id: max_stream_id,
             error: frame.NoError,
             debug: <<>>,
           ),
-        ),
-      )
-      |> queue_wire_bytes(
-        frame.encode(frame.Ping(ack: False, data: shutdown_ping)),
-      )
+        )
+      let ping = frame.encode(frame.Ping(ack: False, data: shutdown_ping))
+
+      State(..state, shutdown: AwaitingShutdownPingAck)
+      |> queue_wire_bytes(goaway)
+      |> queue_wire_bytes(ping)
     }
   }
 }
 
-fn idle_timeout(state: State) -> Result(State, Halt) {
+fn idle_timeout(state: State) -> Result(State, ConnectionStop) {
   let idle_for = monotonic_ms() - state.last_activity
   let timeout = state.options.idle_timeout_ms
   let quiet = dict.is_empty(state.streams) && dict.is_empty(state.workers)
 
   case quiet && idle_for >= timeout {
-    True -> Error(Fail(state, frame.NoError))
+    True -> Error(SendGoawayAndStop(state, frame.NoError))
+
     False -> {
       let wait = case quiet {
         True -> timeout - idle_for

@@ -49,6 +49,7 @@ pub fn handle_message(state: State, connection: tup.Connection) -> Next {
     Ok(parser.Complete(head, metadata, remaining)) ->
       handle_request(state, connection, head, metadata, remaining)
     Ok(parser.Incomplete) -> Continue(state)
+
     Error(error) -> {
       logging.log(
         logging.Error,
@@ -57,6 +58,7 @@ pub fn handle_message(state: State, connection: tup.Connection) -> Next {
 
       case error {
         parser.BadVersion -> Nil
+
         _other ->
           parser.error_to_status(error)
           |> encoder.error_response
@@ -76,6 +78,7 @@ pub fn rearm_idle_timer(state: State) -> Result(State, Nil) {
         connection.start_idle_timer(state.connection_messages, remaining)
       Ok(State(..state, idle_timer:))
     }
+
     False -> Error(Nil)
   }
 }
@@ -106,8 +109,12 @@ fn handle_request(
     )
 
   let request = to_request(head, connection, body_reader)
+  let handler_result = {
+    use <- rescue.run
+    state.handler.respond(request)
+  }
 
-  case rescue.run(fn() { state.handler.respond(request) }) {
+  case handler_result {
     Error(details) -> {
       logging.log(
         logging.Error,
@@ -125,15 +132,17 @@ fn handle_request(
         )
       Close
     }
+
     Ok(response) -> {
       let drained = drain_request_signals(request_signals)
       let RequestRemainder(buffer, body_keep_alive) =
-        resolve_body(body_reader, drained.body, state.options)
+        prepare_request_remainder(body_reader, drained.body, state.options)
       let keep_alive =
         http1.and_keep_alive(metadata.keep_alive, body_keep_alive)
 
       let sent =
         respond(state, connection, response, head, keep_alive, request_signals)
+
       case sent {
         Ok(SentKeepAlive(date_cache)) ->
           await_next_request(State(..state, date_cache:), buffer, connection)
@@ -152,7 +161,7 @@ fn respond(
   keep_alive: http1.KeepAlive,
   request_signals: process.Subject(http1.RequestSignal),
 ) -> Result(Sent, socket.SocketError) {
-  case
+  let encoded_response =
     encoder.encode_response(
       response,
       head.method,
@@ -160,7 +169,8 @@ fn respond(
       keep_alive,
       state.date_cache,
     )
-  {
+
+  case encoded_response {
     Ok(#(encoded, date_cache)) -> {
       let #(transport, socket) = tup.socket(connection)
       send_response(
@@ -172,6 +182,7 @@ fn respond(
         date_cache,
       )
     }
+
     Error(error) -> {
       logging.log(logging.Error, encoder.error_to_string(error))
       file.release_body(response.body)
@@ -182,6 +193,7 @@ fn respond(
           encoder.internal_server_error()
       }
       send_error_response(connection, response)
+
       Ok(SentClose)
     }
   }
@@ -249,6 +261,7 @@ fn send_response(
       use Nil <- result.try(socket.send(transport, socket, head))
       Ok(to_sent(keep_alive, date_cache))
     }
+
     encoder.InlineBody(body) -> {
       use Nil <- result.try(socket.send(
         transport,
@@ -257,17 +270,20 @@ fn send_response(
       ))
       Ok(to_sent(keep_alive, date_cache))
     }
+
     encoder.FileBody(data) ->
       case socket.send(transport, socket, head) {
         Error(reason) -> {
           file.release(data)
           Error(reason)
         }
+
         Ok(Nil) -> {
           use Nil <- result.try(file.send_and_close(transport, socket, data))
           Ok(to_sent(keep_alive, date_cache))
         }
       }
+
     encoder.StreamingBody(handler: stream_handler, framing:) -> {
       use Nil <- result.try(socket.send(transport, socket, head))
 
@@ -280,7 +296,12 @@ fn send_response(
           keep_alive:,
         ))
 
-      case rescue.run(fn() { stream_handler(writer) }) {
+      let handler_result = {
+        use <- rescue.run
+        stream_handler(writer)
+      }
+
+      case handler_result {
         Error(details) -> {
           logging.log(
             logging.Error,
@@ -288,6 +309,7 @@ fn send_response(
           )
           Ok(SentClose)
         }
+
         Ok(Nil) -> {
           let drained = drain_request_signals(request_signals)
           case drained.stream {
@@ -298,6 +320,7 @@ fn send_response(
         }
       }
     }
+
     encoder.WebsocketBody(context:, handler: websocket_handler) -> {
       let _cancelled = process.cancel_timer(state.idle_timer)
       let _timeout = process.receive(state.connection_messages, 0)
@@ -313,6 +336,7 @@ fn send_response(
         connection.StoppedAbnormal(reason) -> Ok(SentAbnormal(reason))
       }
     }
+
     encoder.SseBody(handler: sse_handler, framing:) -> {
       use Nil <- result.try(socket.send(transport, socket, head))
 
@@ -329,6 +353,7 @@ fn send_response(
 
       case outcome {
         connection.StoppedAbnormal(reason) -> Ok(SentAbnormal(reason))
+
         connection.Stopped ->
           http1.and_keep_alive(keep_alive, stream_keep_alive)
           |> to_sent(date_cache)
@@ -352,7 +377,7 @@ type RequestRemainder {
   RequestRemainder(next_request_bytes: BitArray, keep_alive: http1.KeepAlive)
 }
 
-fn resolve_body(
+fn prepare_request_remainder(
   reader: http1.RequestBodyReader,
   drained: option.Option(http1.BodySignal),
   options: http1.Options,
@@ -362,6 +387,7 @@ fn resolve_body(
       RequestRemainder(next_request_bytes, http1.KeepAlive)
     option.Some(http1.BodyAbandoned) ->
       RequestRemainder(<<>>, http1.CloseAfterResponse)
+
     option.Some(http1.BodyProgress(
       unread_buffer:,
       bytes_read:,
@@ -375,6 +401,7 @@ fn resolve_body(
         expect_continue: False,
       )
       |> drain_remaining(options)
+
     option.None if reader.expect_continue ->
       RequestRemainder(<<>>, http1.CloseAfterResponse)
     option.None -> drain_remaining(reader, options)
@@ -391,27 +418,29 @@ type RequestSignals {
 fn drain_request_signals(
   request_signals: process.Subject(http1.RequestSignal),
 ) -> RequestSignals {
-  do_drain_request_signals(
+  collect_request_signals(
     request_signals,
     RequestSignals(body: option.None, stream: option.None),
   )
 }
 
-fn do_drain_request_signals(
+fn collect_request_signals(
   request_signals: process.Subject(http1.RequestSignal),
   acc: RequestSignals,
 ) -> RequestSignals {
   case process.receive(request_signals, 0) {
     Ok(http1.BodySignal(signal)) ->
-      do_drain_request_signals(
+      collect_request_signals(
         request_signals,
         RequestSignals(..acc, body: option.Some(signal)),
       )
+
     Ok(http1.StreamSignal(signal)) ->
-      do_drain_request_signals(
+      collect_request_signals(
         request_signals,
         RequestSignals(..acc, stream: option.Some(signal)),
       )
+
     Error(Nil) -> acc
   }
 }
@@ -421,20 +450,20 @@ fn drain_remaining(
   options: http1.Options,
 ) -> RequestRemainder {
   let http1.RequestBodyReader(bytes_read:, ..) = reader
-  do_drain_remaining(
+  drain_body_with_limit(
     reader,
     bytes_read + options.auto_drain_limit_bytes,
     options,
   )
 }
 
-fn do_drain_remaining(
+fn drain_body_with_limit(
   reader: http1.RequestBodyReader,
   limit: Int,
   options: http1.Options,
 ) -> RequestRemainder {
-  case pull_chunk(reader, options.auto_drain_chunk_bytes, limit) {
-    Ok(PulledChunk(_data, next)) -> do_drain_remaining(next, limit, options)
+  case read_next_body_slice(reader, options.auto_drain_chunk_bytes, limit) {
+    Ok(PulledChunk(_data, next)) -> drain_body_with_limit(next, limit, options)
     Ok(PulledDone(_trailers, leftover)) ->
       RequestRemainder(leftover, http1.KeepAlive)
     Error(_reason) -> RequestRemainder(<<>>, http1.CloseAfterResponse)
@@ -460,7 +489,9 @@ pub fn read_body(
       )
       Ok(#(body, trailers))
     }
+
     http1.Fixed(_length), Error(BodyTooLarge) -> Error(BodyTooLarge)
+
     _framing, Error(error) -> {
       send_body_signal(request_signals, http1.BodyAbandoned)
       Error(error)
@@ -487,7 +518,7 @@ pub fn read_body_chunk(
 ) -> Result(BodyReadEvent, BodyError) {
   let request_signals = reader.request_signals
 
-  case pull_chunk(reader, max_chunk_bytes, limit) {
+  case read_next_body_slice(reader, max_chunk_bytes, limit) {
     Ok(PulledChunk(data, next)) -> {
       let http1.RequestBodyReader(
         unread_buffer:,
@@ -502,6 +533,7 @@ pub fn read_body_chunk(
 
       Ok(Chunk(data, next))
     }
+
     Ok(PulledDone(trailers, leftover)) -> {
       send_body_signal(
         request_signals,
@@ -510,6 +542,7 @@ pub fn read_body_chunk(
 
       Ok(Done(trailers))
     }
+
     Error(error) -> {
       send_body_signal(request_signals, http1.BodyAbandoned)
 
@@ -523,19 +556,20 @@ fn consume_body(
   limit: Int,
   chunks: List(BitArray),
 ) -> Result(#(BitArray, List(#(String, String)), BitArray), BodyError) {
-  case pull_chunk(reader, limit, limit) {
+  case read_next_body_slice(reader, limit, limit) {
     Ok(PulledChunk(data, next)) -> consume_body(next, limit, [data, ..chunks])
-    Ok(PulledDone(trailers, leftover)) ->
-      Ok(#(join_chunks(chunks), trailers, leftover))
-    Error(error) -> Error(error)
-  }
-}
 
-fn join_chunks(chunks: List(BitArray)) -> BitArray {
-  case chunks {
-    [] -> <<>>
-    [chunk] -> chunk
-    _chunks -> chunks |> list.reverse |> bit_array.concat
+    Ok(PulledDone(trailers, leftover)) -> {
+      let body = case chunks {
+        [] -> <<>>
+        [chunk] -> chunk
+        _chunks -> chunks |> list.reverse |> bit_array.concat
+      }
+
+      Ok(#(body, trailers, leftover))
+    }
+
+    Error(error) -> Error(error)
   }
 }
 
@@ -550,11 +584,11 @@ fn to_body_result(
 }
 
 pub type BodyPull {
-  PulledChunk(data: BitArray, connection: http1.RequestBodyReader)
+  PulledChunk(data: BitArray, reader: http1.RequestBodyReader)
   PulledDone(trailers: List(#(String, String)), next_request_bytes: BitArray)
 }
 
-pub fn pull_chunk(
+pub fn read_next_body_slice(
   reader: http1.RequestBodyReader,
   max_chunk_bytes: Int,
   limit: Int,
@@ -570,25 +604,31 @@ pub fn pull_chunk(
   case framing {
     http1.NoBody -> Ok(PulledDone([], buffer))
     http1.Fixed(length) if length > limit -> Error(BodyTooLarge)
+
     http1.Fixed(length) ->
       send_continue(reader)
       |> pull_fixed_chunk(length, bytes_read, max_chunk_bytes)
       |> to_body_result
-    http1.Chunked ->
-      send_continue(reader)
-      |> pull_chunked_body_slice(
+
+    http1.Chunked -> {
+      let reader = send_continue(reader)
+
+      pull_chunked_body_slice(
+        reader,
         limit,
         bytes_read,
         chunk_bytes_remaining,
         max_chunk_bytes,
       )
       |> to_body_result
+    }
   }
 }
 
 fn send_continue(reader: http1.RequestBodyReader) -> http1.RequestBodyReader {
   case reader.expect_continue {
     False -> reader
+
     True -> {
       let continue = bytes_tree.from_bit_array(encoder.continue_response)
       let _sent = socket.send(reader.transport, reader.socket, continue)
@@ -608,6 +648,7 @@ fn pull_fixed_chunk(
 
   case length - bytes_read {
     0 -> Ok(PulledDone([], buffer))
+
     remaining -> {
       let slice_bytes = int.min(remaining, max_chunk_bytes)
       use #(data, leftover) <- result.try(read_exact(
@@ -637,18 +678,21 @@ fn read_exact(
 ) -> Result(#(BitArray, BitArray), parser.ParseError) {
   case buffer {
     <<data:bytes-size(length), leftover:bits>> -> Ok(#(data, leftover))
-    _buffer ->
-      case
+
+    _buffer -> {
+      let received =
         socket.receive(
           transport,
           socket,
           length - bit_array.byte_size(buffer),
           socket.Milliseconds(timeout),
         )
-      {
+
+      case received {
         Ok(more) -> Ok(#(connection.append_buffer(buffer, more), <<>>))
         Error(_reason) -> Error(parser.BodyReadFailed)
       }
+    }
   }
 }
 
@@ -670,7 +714,7 @@ fn pull_chunked_body_slice(
   case chunk_bytes_remaining {
     0 -> {
       use #(size, buffer) <- result.try(
-        pull_until(
+        read_until_parsed(
           transport,
           socket,
           buffer,
@@ -682,7 +726,7 @@ fn pull_chunked_body_slice(
       case size {
         0 -> {
           use #(trailers, _state, buffer) <- result.try({
-            use buffer <- pull_until(
+            use buffer <- read_until_parsed(
               transport,
               socket,
               buffer,
@@ -699,12 +743,14 @@ fn pull_chunked_body_slice(
 
           Ok(PulledDone(trailers, buffer))
         }
+
         size if bytes_read + size > limit -> Error(parser.ChunkTooLarge)
         size ->
           http1.RequestBodyReader(..reader, unread_buffer: buffer)
           |> take_chunk_slice(bytes_read, size, max_chunk_bytes)
       }
     }
+
     remaining ->
       take_chunk_slice(reader, bytes_read, remaining, max_chunk_bytes)
   }
@@ -726,7 +772,7 @@ fn take_chunk_slice(
   }
 
   use #(data, buffer) <- result.try({
-    use buffer <- pull_until(
+    use buffer <- read_until_parsed(
       transport,
       socket,
       buffer,
@@ -745,7 +791,7 @@ fn take_chunk_slice(
   Ok(PulledChunk(data, reader))
 }
 
-fn pull_until(
+fn read_until_parsed(
   transport: socket.Transport,
   socket: socket.Socket,
   buffer: BitArray,
@@ -755,16 +801,18 @@ fn pull_until(
   case step(buffer) {
     parser.StepDone(value) -> Ok(value)
     parser.ParseError(error) -> Error(error)
+
     parser.NeedMoreData ->
       case socket.receive(transport, socket, 0, socket.Milliseconds(timeout)) {
         Ok(more) ->
-          pull_until(
+          read_until_parsed(
             transport,
             socket,
             connection.append_buffer(buffer, more),
             timeout,
             step,
           )
+
         Error(_reason) -> Error(parser.BodyReadFailed)
       }
   }
@@ -780,13 +828,9 @@ fn parse_chunk_line(
     parser.ChunkSizeLineTooLong,
     parser.BadChunkSize,
   ))
-  use size <- parser.try_step(parse_chunk_size(line))
-  parser.StepDone(#(size, remaining))
-}
 
-fn parse_chunk_size(line: BitArray) -> parser.ParseStep(Int) {
   case parse_hex_digits(line, 0, False) {
-    Ok(size) -> parser.StepDone(size)
+    Ok(size) -> parser.StepDone(#(size, remaining))
     Error(Nil) -> parser.ParseError(parser.BadChunkSize)
   }
 }
@@ -811,24 +855,29 @@ fn parse_hex_digits(
   case bits {
     <<byte, remaining:bits>> if byte >= ascii_zero && byte <= ascii_nine ->
       parse_hex_digits(remaining, acc * 16 + { byte - ascii_zero }, True)
+
     <<byte, remaining:bits>> if byte >= ascii_lower_a && byte <= ascii_lower_f ->
       parse_hex_digits(
         remaining,
         acc * 16 + { byte - ascii_lower_a + 10 },
         True,
       )
+
     <<byte, remaining:bits>> if byte >= ascii_upper_a && byte <= ascii_upper_f ->
       parse_hex_digits(
         remaining,
         acc * 16 + { byte - ascii_upper_a + 10 },
         True,
       )
+
     <<>> if seen_digit -> Ok(acc)
+
     _extension if seen_digit ->
       case valid_chunk_extensions(bits) {
         True -> Ok(acc)
         False -> Error(Nil)
       }
+
     _bits -> Error(Nil)
   }
 }
@@ -848,12 +897,14 @@ fn take_chunk_prefix(
       case buffer {
         <<data:bytes-size(slice_bytes), "\r\n", remaining:bits>> ->
           parser.StepDone(#(data, remaining))
+
         _buffer ->
           case bit_array.byte_size(buffer) < slice_bytes + 2 {
             True -> parser.NeedMoreData
             False -> parser.ParseError(parser.BadChunkFraming)
           }
       }
+
     PartialSlice ->
       case buffer {
         <<data:bytes-size(slice_bytes), remaining:bits>> ->
@@ -876,26 +927,26 @@ pub fn socket_selector(
   messages: process.Selector(user_message),
 ) -> process.Selector(SocketEvent(user_message)) {
   process.map_selector(messages, UserMessage)
-  |> process.select_record(atom.create("tcp"), 2, packet)
-  |> process.select_record(atom.create("ssl"), 2, packet)
-  |> process.select_record(atom.create("tcp_closed"), 1, closed)
-  |> process.select_record(atom.create("ssl_closed"), 1, closed)
-  |> process.select_record(atom.create("tcp_error"), 2, failed)
-  |> process.select_record(atom.create("ssl_error"), 2, failed)
+  |> process.select_record(atom.create("tcp"), 2, socket_data_event)
+  |> process.select_record(atom.create("ssl"), 2, socket_data_event)
+  |> process.select_record(atom.create("tcp_closed"), 1, socket_closed_event)
+  |> process.select_record(atom.create("ssl_closed"), 1, socket_closed_event)
+  |> process.select_record(atom.create("tcp_error"), 2, socket_error_event)
+  |> process.select_record(atom.create("ssl_error"), 2, socket_error_event)
   |> process.select_record(atom.create("tcp_passive"), 1, socket_passive)
   |> process.select_record(atom.create("ssl_passive"), 1, socket_passive)
   |> connection.select_exits(Exited)
 }
 
-fn packet(record: dynamic.Dynamic) -> SocketEvent(user_message) {
+fn socket_data_event(record: dynamic.Dynamic) -> SocketEvent(user_message) {
   SocketData(socket_payload(record))
 }
 
-fn closed(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
+fn socket_closed_event(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
   Closed
 }
 
-fn failed(record: dynamic.Dynamic) -> SocketEvent(user_message) {
+fn socket_error_event(record: dynamic.Dynamic) -> SocketEvent(user_message) {
   socket_error_reason(record)
   |> socket.describe_error
   |> Failed

@@ -35,6 +35,7 @@ fn handle_request(
       |> response.set_header("content-type", "text/plain; charset=utf-8")
       |> response.set_body(ewe.Text("Hello, " <> name <> "!"))
     }
+
     ["bytes", amount] -> {
       // Use Bytes for binary responses. We generate random bytes to
       // demonstrate sending binary data.
@@ -49,6 +50,7 @@ fn handle_request(
       |> response.set_header("content-type", "application/octet-stream")
       |> response.set_body(body)
     }
+
     _segments ->
       // Use Empty for responses with no body (like 404, 204, etc).
       // You don't need to set content-type for empty bodies.

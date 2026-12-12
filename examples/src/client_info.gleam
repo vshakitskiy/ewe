@@ -59,6 +59,7 @@ fn describe_client(connection: ewe.Connection) -> String {
 
       host <> ":" <> int.to_string(port)
     }
+
     // A unix socket client is unnamed unless it bound a path of its own, which
     // clients rarely do, so most of the time there is no path to report.
     ewe.UnixSocketAddress(path: "") -> "unix socket"

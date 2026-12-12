@@ -156,7 +156,7 @@ start_results() {
   mkdir -p "$RESULTS_DIR/raw" "$RESULTS_DIR/logs"
 }
 
-record() {
+append_results_row() {
   local IFS=,
   echo "$server,$protocol,$case_name,$*" >> "$CSV"
 }
@@ -344,7 +344,7 @@ throughput_measure() {
       status=ok
     fi
 
-    record "$repeat" "$rate" "$status"
+    append_results_row "$repeat" "$rate" "$status"
     if [ "$status" = ok ]; then printf ' %10.0f' "$rate"; else printf ' %10s' "$status"; fi
   done
   echo
@@ -395,7 +395,7 @@ latency_measure() {
       continue
     fi
 
-    record "$rate" "$row"
+    append_results_row "$rate" "$row"
     IFS=, read -r achieved p50 p99 _p999 status <<< "$row"
     printf '    %7s req/s  achieved %7.0f  p50 %7sus  p99 %8sus  %s\n' \
       "$rate" "$achieved" "$p50" "$p99" "$status"

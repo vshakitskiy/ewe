@@ -58,6 +58,7 @@ fn handle_request(
     http.Get, "/hello" ->
       response.new(200)
       |> response.set_body(mist.Bytes(bytes_tree.from_string("Hello, Joe!")))
+
     http.Post, "/echo" ->
       case mist.read_body(request, 10_000_000) {
         Ok(req) ->
@@ -66,6 +67,7 @@ fn handle_request(
         Error(_error) ->
           response.new(400) |> response.set_body(mist.Bytes(bytes_tree.new()))
       }
+
     http.Post, "/echo/chunked" -> echo_chunked(request)
     http.Get, "/stream" -> stream_hello(request)
     http.Get, "/stream/small" ->
@@ -105,6 +107,7 @@ fn echo_chunked(
         Ok(body) -> response.new(200) |> response.set_body(mist.Bytes(body))
         Error(Nil) -> failed
       }
+
     Error(_reason) -> failed
   }
 }
@@ -144,6 +147,7 @@ fn stream_hello(
           let assert Ok(Nil) = mist.send_chunk(connection, data)
           mist.chunk_continue(state)
         }
+
         StreamDone -> mist.chunk_stop()
       }
     },
@@ -172,6 +176,7 @@ fn stream_burst(
       case mist.send_chunk(connection, chunk) {
         Error(Nil) -> mist.chunk_stop()
         Ok(Nil) if n >= count -> mist.chunk_stop()
+
         Ok(Nil) -> {
           process.send(subject, Tick(n + 1))
           mist.chunk_continue(subject)
@@ -199,6 +204,7 @@ fn sse_burst(
       case mist.send_event(connection, tick_event(data)) {
         Error(Nil) -> actor.stop()
         Ok(Nil) if n >= count -> actor.stop()
+
         Ok(Nil) -> {
           process.send(subject, Tick(n + 1))
           actor.continue(subject)

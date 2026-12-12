@@ -124,6 +124,7 @@ fn receive_stream_event(
       request_body_event(conn)
       websocket.Data(data, end_of_input: False)
     }
+
     Body(http2.LastChunkEvent(data, _trailers)) ->
       websocket.Data(data, end_of_input: True)
     Body(http2.DoneEvent(_trailers)) -> websocket.Data(<<>>, end_of_input: True)

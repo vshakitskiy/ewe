@@ -42,6 +42,7 @@ fn append_single_line_field(
 ) -> bytes_tree.BytesTree {
   case value {
     option.None -> tree
+
     option.Some(value) ->
       bytes_tree.append_string(tree, prefix)
       |> bytes_tree.append_string(strip_line_breaks(value))
@@ -56,6 +57,7 @@ fn append_repeated_lines(
 ) -> bytes_tree.BytesTree {
   case value {
     option.None -> tree
+
     option.Some(value) -> {
       use tree, line <- list.fold(split_line_breaks(value), tree)
       bytes_tree.append_string(tree, prefix)

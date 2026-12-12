@@ -16,7 +16,7 @@ type Session(user_state, user_message) {
     on_close: fn(user_state) -> Nil,
     selector: process.Selector(http1.SocketEvent(user_message)),
     state: user_state,
-    reuse: InputState,
+    input_state: InputState,
   )
 }
 
@@ -42,7 +42,7 @@ pub fn run(
       on_close:,
       selector: http1.socket_selector(messages),
       state:,
-      reuse: NoInputReceived,
+      input_state: NoInputReceived,
     )
 
   case activate(session_connection) {
@@ -53,26 +53,31 @@ pub fn run(
 
 fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
   case process.selector_receive_forever(session.selector) {
-    http1.SocketData(_data) -> loop(Session(..session, reuse: InputDiscarded))
+    http1.SocketData(_data) ->
+      loop(Session(..session, input_state: InputDiscarded))
+
     http1.SocketPassive ->
       case activate(session.session_connection) {
         Ok(Nil) -> loop(session)
         Error(reason) -> socket_failed(session, reason)
       }
+
     http1.Closed | http1.Exited(connection.ParentExited) ->
-      abandoned(session, connection.Stopped)
+      finish_without_keep_alive(session, connection.Stopped)
     http1.Exited(connection.LinkedProcessExitedNormally) -> loop(session)
     http1.Failed(reason)
     | http1.Exited(connection.LinkedProcessFailed(reason)) ->
-      abandoned(session, connection.StoppedAbnormal(reason))
+      finish_without_keep_alive(session, connection.StoppedAbnormal(reason))
+
     http1.UserMessage(message) -> {
       let handle = connection.Http1Sse(session.session_connection)
 
-      case
-        rescue.run_message_handler("server-sent events handler", fn() {
-          session.handler(handle, session.state, message)
-        })
-      {
+      let next = {
+        use <- rescue.run_message_handler("server-sent events handler")
+        session.handler(handle, session.state, message)
+      }
+
+      case next {
         connection.Continue(user_state: state, selector:) -> {
           let selector =
             option.map(selector, http1.socket_selector)
@@ -80,17 +85,23 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
 
           loop(Session(..session, state:, selector:))
         }
+
         connection.Stop ->
-          finish_session(session, connection.Stopped, keep_alive(session.reuse))
+          finish_session(
+            session,
+            connection.Stopped,
+            keep_alive(session.input_state),
+          )
+
         connection.StopAbnormal(reason) ->
-          abandoned(session, connection.StoppedAbnormal(reason))
+          finish_without_keep_alive(session, connection.StoppedAbnormal(reason))
       }
     }
   }
 }
 
-fn keep_alive(reuse: InputState) -> http1_connection.KeepAlive {
-  case reuse {
+fn keep_alive(input_state: InputState) -> http1_connection.KeepAlive {
+  case input_state {
     NoInputReceived -> http1_connection.KeepAlive
     InputDiscarded -> http1_connection.CloseAfterResponse
   }
@@ -102,10 +113,10 @@ fn socket_failed(
 ) -> connection.Outcome {
   socket.describe_error(reason)
   |> connection.StoppedAbnormal
-  |> abandoned(session, _)
+  |> finish_without_keep_alive(session, _)
 }
 
-fn abandoned(
+fn finish_without_keep_alive(
   session: Session(user_state, user_message),
   outcome: connection.Outcome,
 ) -> connection.Outcome {
@@ -129,9 +140,10 @@ fn finish_session(
   |> http1_connection.StreamSignal
   |> process.send(session_connection.request_signals, _)
 
-  rescue.run_and_log("server-sent events close handler", fn() {
+  {
+    use <- rescue.run_and_log("server-sent events close handler")
     session.on_close(session.state)
-  })
+  }
 
   outcome
 }

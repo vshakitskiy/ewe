@@ -18,15 +18,18 @@ import gleam/string
 fn app(req: request.Request(ewe.Connection)) -> response.Response(ewe.Body) {
   case request.path_segments(req) {
     ["hello"] -> text(200, "hello")
+
     ["big", size] -> {
       let assert Ok(size) = int.parse(size)
       response.new(200)
       |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(filler(size))))
     }
+
     ["hang"] -> {
       process.sleep_forever()
       text(200, "")
     }
+
     _path -> text(404, "")
   }
 }
@@ -39,11 +42,13 @@ fn filler(size: Int) -> BitArray {
   string.repeat("x", size) |> bit_array.from_string
 }
 
-fn ready() -> client.Client {
+fn connect_test_client() -> client.Client {
   client.serve(app) |> client.handshake([])
 }
 
-fn ready_with(options: ewe.Http2Options) -> client.Client {
+fn connect_test_client_with_options(
+  options: ewe.Http2Options,
+) -> client.Client {
   client.serve_with(app, options) |> client.handshake([])
 }
 
@@ -140,7 +145,7 @@ pub fn request_body_round_trips_test() -> Nil {
 }
 
 pub fn data_beyond_the_stream_window_is_flow_control_error_test() -> Nil {
-  ready_with(
+  connect_test_client_with_options(
     ewe.Http2Options(
       ..ewe.default_http2_options(),
       initial_window_size: 16_384,
@@ -179,7 +184,7 @@ pub fn response_waits_for_the_connection_window_test() -> Nil {
     |> client.handshake([frame.InitialWindowSize(1_000_000)])
     |> client.get(1, "/big/70000")
   let #(_headers, client) = client.receive(client)
-  let client = drain(client, 65_535)
+  let client = receive_data_bytes(client, 65_535)
 
   assert client.is_quiet(client)
 
@@ -190,13 +195,14 @@ pub fn response_waits_for_the_connection_window_test() -> Nil {
   Nil
 }
 
-fn drain(client: client.Client, remaining: Int) -> client.Client {
+fn receive_data_bytes(client: client.Client, remaining: Int) -> client.Client {
   case remaining {
     0 -> client
+
     _remaining -> {
       let #(received, client) = client.receive(client)
       let assert frame.Data(payload_length:, ..) = received
-      drain(client, remaining - payload_length)
+      receive_data_bytes(client, remaining - payload_length)
     }
   }
 }
@@ -220,7 +226,7 @@ pub fn raised_initial_window_resumes_a_stalled_response_test() -> Nil {
 }
 
 pub fn end_stream_with_nonzero_content_length_is_reset_test() -> Nil {
-  ready()
+  connect_test_client()
   |> client.headers(
     1,
     list.append(client.request_fields("POST", "/hello"), [
@@ -255,7 +261,12 @@ pub fn trailers_reach_the_handler_test() -> Nil {
 
 pub fn discarded_field_block_still_updates_hpack_test() -> Nil {
   let client =
-    client.headers(ready(), 1, client.request_fields("GET", "/hang"), True)
+    client.headers(
+      connect_test_client(),
+      1,
+      client.request_fields("GET", "/hang"),
+      True,
+    )
   let client = client.headers(client, 1, [#("x-indexed", "value")], True)
   let client = expect_reset(client, 1, frame.StreamClosed)
 
@@ -275,7 +286,7 @@ pub fn discarded_field_block_still_updates_hpack_test() -> Nil {
 }
 
 pub fn streams_beyond_the_limit_are_refused_test() -> Nil {
-  ready_with(
+  connect_test_client_with_options(
     ewe.Http2Options(
       ..ewe.default_http2_options(),
       max_concurrent_streams: Some(2),
@@ -320,7 +331,7 @@ pub fn handlers_still_stopping_count_toward_the_limit_test() -> Nil {
 
 pub fn continuation_limit_is_exact_test() -> Nil {
   let client =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(
         ..ewe.default_http2_options(),
         max_continuation_frames: 3,
@@ -342,7 +353,7 @@ pub fn continuation_limit_is_exact_test() -> Nil {
 
 pub fn continuation_flood_is_enhance_your_calm_test() -> Nil {
   let client =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(
         ..ewe.default_http2_options(),
         max_continuation_frames: 3,
@@ -357,7 +368,7 @@ pub fn continuation_flood_is_enhance_your_calm_test() -> Nil {
 
 pub fn protocol_is_refused_when_not_advertised_test() -> Nil {
   let _client =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(..ewe.default_http2_options(), websocket: False),
     )
     |> client.headers(
@@ -371,7 +382,7 @@ pub fn protocol_is_refused_when_not_advertised_test() -> Nil {
 
 pub fn oversized_header_list_is_answered_with_431_test() -> Nil {
   let #(received, _client) =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(
         ..ewe.default_http2_options(),
         max_header_list_size: Some(200),
@@ -391,7 +402,7 @@ pub fn oversized_header_list_is_answered_with_431_test() -> Nil {
 }
 
 pub fn oversized_request_beyond_the_stream_limit_is_refused_test() -> Nil {
-  ready_with(
+  connect_test_client_with_options(
     ewe.Http2Options(
       ..ewe.default_http2_options(),
       max_concurrent_streams: Some(1),
@@ -423,7 +434,7 @@ fn reset_hanging(
 }
 
 pub fn rapid_client_resets_are_enhance_your_calm_test() -> Nil {
-  ready_with(
+  connect_test_client_with_options(
     ewe.Http2Options(..ewe.default_http2_options(), rapid_reset_threshold: 3),
   )
   |> reset_hanging([1, 3, 5, 7])
@@ -432,7 +443,7 @@ pub fn rapid_client_resets_are_enhance_your_calm_test() -> Nil {
 
 pub fn reset_count_starts_over_each_window_test() -> Nil {
   let client =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(
         ..ewe.default_http2_options(),
         rapid_reset_window: 100,
@@ -452,7 +463,7 @@ pub fn reset_count_starts_over_each_window_test() -> Nil {
 
 pub fn resets_after_the_handler_returned_are_not_counted_test() -> Nil {
   let client =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(..ewe.default_http2_options(), rapid_reset_threshold: 1),
     )
 
@@ -483,7 +494,7 @@ pub fn resets_after_the_handler_returned_are_not_counted_test() -> Nil {
 
 pub fn provoked_server_resets_are_enhance_your_calm_test() -> Nil {
   let client =
-    ready_with(
+    connect_test_client_with_options(
       ewe.Http2Options(..ewe.default_http2_options(), rapid_reset_threshold: 3),
     )
 
@@ -583,7 +594,7 @@ pub fn streaming_writer_learns_of_reset_test() -> Nil {
 
 pub fn client_goaway_is_answered_and_closes_the_connection_test() -> Nil {
   let #(received, client) =
-    ready()
+    connect_test_client()
     |> client.send(frame.Goaway(0, frame.NoError, <<>>))
     |> client.receive
 
@@ -614,7 +625,9 @@ pub fn client_goaway_lets_a_flow_control_stalled_stream_finish_test() -> Nil {
 }
 
 pub fn idle_connection_is_sent_goaway_test() -> Nil {
-  ready_with(ewe.Http2Options(..ewe.default_http2_options(), idle_timeout: 50))
+  connect_test_client_with_options(
+    ewe.Http2Options(..ewe.default_http2_options(), idle_timeout: 50),
+  )
   |> expect_goaway(frame.NoError)
 }
 
@@ -637,7 +650,7 @@ pub fn closing_the_socket_stops_a_running_handler_test() -> Nil {
 
 pub fn goaway_error_from_client_closes_at_once_test() -> Nil {
   let client =
-    ready()
+    connect_test_client()
     |> client.get(1, "/hang")
     |> client.send(frame.Goaway(0, frame.InternalError, <<>>))
 
@@ -647,7 +660,7 @@ pub fn goaway_error_from_client_closes_at_once_test() -> Nil {
 // Outbound frames and files
 
 pub fn response_body_respects_peer_max_frame_size_test() -> Nil {
-  let client = ready() |> client.get(1, "/big/40000")
+  let client = connect_test_client() |> client.get(1, "/big/40000")
   let #(_headers, client) = client.receive(client)
   let #(first, client) = client.receive(client)
   let #(second, client) = client.receive(client)
@@ -710,15 +723,15 @@ fn serve_file() -> Int {
 }
 
 fn write_served_file() -> BitArray {
-  let data = counting(100_000, <<>>)
+  let data = countdown_pattern(100_000, <<>>)
   write_file(served_file, data)
   data
 }
 
-fn counting(size: Int, acc: BitArray) -> BitArray {
+fn countdown_pattern(size: Int, acc: BitArray) -> BitArray {
   case size {
     0 -> acc
-    _size -> counting(size - 1, <<acc:bits, { size % 251 }>>)
+    _size -> countdown_pattern(size - 1, <<acc:bits, { size % 251 }>>)
   }
 }
 
@@ -757,7 +770,7 @@ pub fn file_body_fits_in_one_data_frame_with_a_large_peer_limit_test() -> Nil {
 
 pub fn get_returns_the_handler_body_and_response_headers_test() -> Nil {
   let #(received, _client) =
-    ready()
+    connect_test_client()
     |> client.get(1, "/hello")
     |> client.response(1)
 
@@ -770,7 +783,7 @@ pub fn get_returns_the_handler_body_and_response_headers_test() -> Nil {
 
 pub fn early_response_asks_the_client_to_stop_sending_test() -> Nil {
   let client =
-    ready()
+    connect_test_client()
     |> client.headers(1, client.request_fields("POST", "/hello"), False)
   let #(received, client) = client.response(client, 1)
   let assert client.Response(status: 200, ..) = received
@@ -871,7 +884,7 @@ pub fn handler_crash_is_answered_with_on_crash_test() -> Nil {
 
 pub fn head_response_has_length_but_no_body_test() -> Nil {
   let #(received, client) =
-    ready()
+    connect_test_client()
     |> client.headers(1, client.request_fields("HEAD", "/big/1234"), True)
     |> client.response(1)
 
@@ -1026,6 +1039,7 @@ pub fn websocket_over_extended_connect_test() -> Nil {
             let assert Ok(Nil) = ewe.send_text_frame(conn, text)
             ewe.continue(state)
           }
+
           ewe.BinaryFrame(_data) | ewe.UserMessage(_message) ->
             ewe.continue(state)
         }

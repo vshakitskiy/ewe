@@ -162,6 +162,7 @@ pub fn each_head_prefix_preserves_the_body_boundary_test() -> Nil {
         True -> {
           assert parse(prefix) == Ok(parser.Incomplete)
         }
+
         False -> {
           let head_size = bit_array.byte_size(head)
           let assert <<_head:bytes-size(head_size), remaining:bits>> = prefix
@@ -368,6 +369,7 @@ pub fn token_names_are_checked_in_headers_and_trailers_test() -> Nil {
   int.range(from: 0, to: 256, with: Nil, run: fn(_state, byte) {
     case byte == colon {
       True -> Nil
+
       False -> {
         let expected = case bit_array.to_string(<<byte>>) {
           Ok(character) -> string.contains(token_characters, character)
@@ -384,6 +386,7 @@ pub fn token_names_are_checked_in_headers_and_trailers_test() -> Nil {
 
             assert headers == request.headers
           }
+
           False -> {
             assert trailer == parser.ParseError(parser.BadHeader)
             assert head == Error(parser.BadHeader)
@@ -644,6 +647,7 @@ pub fn trailer_values_use_the_same_validation_and_whitespace_rules_test() -> Nil
             bit_array.to_string(<<prefix:utf8, "a", byte, "z">>)
           assert headers == [#("x-test", value)]
         }
+
         False -> {
           assert parse_trailers(line) == parser.ParseError(parser.BadHeader)
         }

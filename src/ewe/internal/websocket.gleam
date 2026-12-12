@@ -74,28 +74,32 @@ fn loop(
   case session.transport.receive(session.selector) {
     Data(bytes:, end_of_input:) ->
       Session(..session, context: websocks.push_data(session.context, bytes))
-      |> drain(end_of_input)
+      |> decode_buffered_frames(end_of_input)
+
     User(message) -> {
-      use session <- deliver(session, UserMessage(message))
+      use session <- dispatch_message(session, UserMessage(message))
       loop(session)
     }
+
     Shutdown ->
       close(
         session,
         websocks.CloseReason(websocks.GoingAway, "server shutting down"),
       )
+
     Gone -> cleanup_session(session, connection.Stopped)
     Failed(reason) ->
       cleanup_session(session, connection.StoppedAbnormal(reason))
   }
 }
 
-fn drain(
+fn decode_buffered_frames(
   session: Session(transport_event, user_state, user_message),
   end_of_input: Bool,
 ) -> connection.Outcome {
   case websocks.next_frame(session.context) {
     Error(violation) -> close(session, close_reason(violation))
+
     Ok(websocks.MoreData(context:)) -> {
       let session = Session(..session, context:)
 
@@ -104,41 +108,45 @@ fn drain(
         False -> loop(session)
       }
     }
+
     Ok(websocks.Decoded(frame:, context:)) -> {
       let session = Session(..session, context:)
 
       case frame {
-        websocks.Control(websocks.Ping(payload)) ->
-          case
-            session.transport.send(websocks.encode_pong_frame(
-              payload:,
-              masking: option.None,
-            ))
-          {
-            Ok(Nil) -> drain(session, end_of_input)
+        websocks.Control(websocks.Ping(payload)) -> {
+          let pong = websocks.encode_pong_frame(payload:, masking: option.None)
+          let sent = session.transport.send(pong)
+
+          case sent {
+            Ok(Nil) -> decode_buffered_frames(session, end_of_input)
             Error(reason) ->
               cleanup_session(session, connection.StoppedAbnormal(reason))
           }
+        }
+
         websocks.Control(websocks.Pong(_payload))
-        | websocks.Continuation(_payload) -> drain(session, end_of_input)
+        | websocks.Continuation(_payload) ->
+          decode_buffered_frames(session, end_of_input)
         websocks.Control(websocks.Close(reason)) -> close(session, reason)
+
         websocks.Text(payload) -> {
-          use session <- deliver(
+          use session <- dispatch_message(
             session,
             TextMessage(unsafe_to_string(payload)),
           )
-          drain(session, end_of_input)
+          decode_buffered_frames(session, end_of_input)
         }
+
         websocks.Binary(payload) -> {
-          use session <- deliver(session, BinaryMessage(payload))
-          drain(session, end_of_input)
+          use session <- dispatch_message(session, BinaryMessage(payload))
+          decode_buffered_frames(session, end_of_input)
         }
       }
     }
   }
 }
 
-fn deliver(
+fn dispatch_message(
   session: Session(transport_event, user_state, user_message),
   message: Message(user_message),
   next: fn(Session(transport_event, user_state, user_message)) ->
@@ -146,14 +154,16 @@ fn deliver(
 ) -> connection.Outcome {
   let handle = session.transport.handle(session.context)
 
-  case
-    rescue.run_message_handler("websocket handler", fn() {
-      session.handler(handle, session.state, message)
-    })
-  {
+  let decision = {
+    use <- rescue.run_message_handler("websocket handler")
+    session.handler(handle, session.state, message)
+  }
+
+  case decision {
     connection.Stop -> finish(session)
     connection.StopAbnormal(reason) ->
       cleanup_session(session, connection.StoppedAbnormal(reason))
+
     connection.Continue(user_state: state, selector:) -> {
       let selector =
         option.map(selector, session.transport.selector)
@@ -186,9 +196,10 @@ fn cleanup_session(
   session: Session(transport_event, user_state, user_message),
   outcome: connection.Outcome,
 ) -> connection.Outcome {
-  rescue.run_and_log("websocket close handler", fn() {
+  {
+    use <- rescue.run_and_log("websocket close handler")
     session.on_close(session.state)
-  })
+  }
 
   websocks.close_context(session.context)
   outcome
@@ -240,6 +251,7 @@ pub fn compression(
         True -> option.Some(websocks.get_compression_extensions(header))
         False -> option.None
       }
+
     option.None -> option.None
   }
 }

@@ -164,6 +164,7 @@ fn try_receive(
 ) -> Result(#(frame.Frame, Client), socket.ReceiveError) {
   case frame.decode(client.buffer, frame.max_frame_size) {
     frame.Decoded(frame:, rest:) -> Ok(#(frame, Client(..client, buffer: rest)))
+
     frame.NeedMoreData ->
       case socket.receive_bytes(client.socket, timeout) {
         Ok(bytes) ->
@@ -171,6 +172,7 @@ fn try_receive(
           |> try_receive(timeout)
         Error(error) -> Error(error)
       }
+
     frame.StreamError(..) | frame.ConnectionError(..) ->
       panic as "the server sent a malformed frame"
   }
@@ -215,10 +217,10 @@ pub fn is_quiet(client: Client) -> Bool {
 }
 
 pub fn response(client: Client, stream_id: Int) -> #(Received, Client) {
-  collect(client, stream_id, None, <<>>)
+  collect_response(client, stream_id, None, <<>>)
 }
 
-fn collect(
+fn collect_response(
   client: Client,
   stream_id: Int,
   head: option.Option(#(Int, List(#(String, String)))),
@@ -236,18 +238,26 @@ fn collect(
 
           case end_stream {
             True -> #(Response(status:, headers:, body:), client)
+
             False ->
-              collect(client, stream_id, option.Some(#(status, headers)), body)
+              collect_response(
+                client,
+                stream_id,
+                option.Some(#(status, headers)),
+                body,
+              )
           }
         }
+
         True, _fields -> panic as "a response without :status"
-        False, _fields -> collect(client, stream_id, head, body)
+        False, _fields -> collect_response(client, stream_id, head, body)
       }
     }
+
     frame.Data(stream_id: id, end_stream:, data:, payload_length:)
       if id == stream_id
     -> {
-      let client = credit(client, stream_id, payload_length)
+      let client = send_window_updates(client, stream_id, payload_length)
       let body = <<body:bits, data:bits>>
 
       case end_stream, head {
@@ -255,17 +265,20 @@ fn collect(
           Response(status:, headers:, body:),
           client,
         )
-        _end_stream, _head -> collect(client, stream_id, head, body)
+
+        _end_stream, _head -> collect_response(client, stream_id, head, body)
       }
     }
+
     frame.RstStream(stream_id: id, error:) if id == stream_id -> #(
       Reset(error),
       client,
     )
+
     frame.Goaway(error: frame.NoError, ..) ->
-      collect(client, stream_id, head, body)
+      collect_response(client, stream_id, head, body)
     frame.Goaway(error:, ..) -> #(GoneAway(error), client)
-    _other -> collect(client, stream_id, head, body)
+    _other -> collect_response(client, stream_id, head, body)
   }
 }
 
@@ -280,6 +293,7 @@ fn decode_block(
       let assert frame.Continuation(end_headers:, fragment:, ..) = received
       decode_block(client, [fragment, ..fragments], end_headers)
     }
+
     True -> {
       let block = bit_array.concat(list.reverse(fragments))
       let assert Ok(alpacki.DecodedHeaderBlock(
@@ -301,9 +315,10 @@ fn decode_block(
   }
 }
 
-fn credit(client: Client, stream_id: Int, size: Int) -> Client {
+fn send_window_updates(client: Client, stream_id: Int, size: Int) -> Client {
   case size {
     0 -> client
+
     _size -> {
       let _sent =
         socket.send(client.socket, <<
@@ -323,6 +338,7 @@ pub fn wait_until(condition: fn() -> Bool, tries: Int) -> Bool {
   case condition(), tries {
     True, _tries -> True
     False, 0 -> False
+
     False, _tries -> {
       process.sleep(10)
       wait_until(condition, tries - 1)

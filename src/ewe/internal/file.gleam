@@ -25,28 +25,35 @@ pub fn prepare(
     connection.Http1(_conn) -> {
       use descriptor <- result.try(open(path))
 
-      case
+      let file_range =
         size(descriptor)
-        |> result.try(clamp_range(_, offset, limit))
-      {
+        |> result.try(resolve_file_range(_, offset, limit))
+
+      case file_range {
         Ok(#(offset, length)) ->
           Ok(connection.OpenFile(descriptor:, offset:, length:))
+
         Error(error) -> {
           close(descriptor)
           Error(error)
         }
       }
     }
+
     connection.Http2(_connection) -> {
       use file_size <- result.try(stat(path))
-      use #(offset, length) <- result.map(clamp_range(file_size, offset, limit))
+      use #(offset, length) <- result.map(resolve_file_range(
+        file_size,
+        offset,
+        limit,
+      ))
 
       connection.PendingFile(path:, offset:, length:)
     }
   }
 }
 
-fn clamp_range(
+fn resolve_file_range(
   file_size: Int,
   offset: option.Option(Int),
   limit: option.Option(Int),
@@ -55,6 +62,7 @@ fn clamp_range(
 
   case offset >= 0 && offset <= file_size {
     False -> Error(InvalidOffset)
+
     True -> {
       let available = file_size - offset
 
@@ -92,24 +100,16 @@ pub fn send_and_close(
   file: connection.File,
 ) -> Result(Nil, socket.SocketError) {
   case file {
-    connection.OpenFile(descriptor:, offset:, length:) ->
-      send_handle(transport, socket, descriptor, offset, length)
+    connection.OpenFile(descriptor:, offset:, length:) -> {
+      let sent = send_range(transport, socket, descriptor, offset, length)
+      close(descriptor)
+
+      sent
+    }
+
     connection.PendingFile(..) ->
       panic as "an unopened file cannot be written to an HTTP/1 socket"
   }
-}
-
-fn send_handle(
-  transport: socket.Transport,
-  socket: socket.Socket,
-  descriptor: connection.FileDescriptor,
-  offset: Int,
-  length: Int,
-) -> Result(Nil, socket.SocketError) {
-  let sent = send_range(transport, socket, descriptor, offset, length)
-
-  close(descriptor)
-  sent
 }
 
 pub fn send_range(
@@ -121,6 +121,7 @@ pub fn send_range(
 ) -> Result(Nil, socket.SocketError) {
   case length {
     0 -> Ok(Nil)
+
     _length ->
       case transport {
         socket.Tcp -> sendfile_range(descriptor, socket, offset, length)
@@ -141,6 +142,7 @@ fn send_tls_range(
 ) -> Result(Nil, socket.SocketError) {
   case remaining {
     0 -> Ok(Nil)
+
     _remaining -> {
       let amount = int.min(remaining, tls_read_chunk_bytes)
       use data <- result.try(
@@ -149,6 +151,7 @@ fn send_tls_range(
           socket.Failure(dynamic.string("could not read the file")),
         ),
       )
+
       use Nil <- result.try(socket.send(
         transport,
         socket,

@@ -79,6 +79,7 @@ pub fn decode(bytes: BitArray, max_frame_size: Int) -> Decoded {
     >> ->
       case length > max_frame_size {
         True -> ConnectionError(FrameSizeError)
+
         False ->
           case rest {
             <<payload:bytes-size(length), rest:bits>> ->
@@ -86,6 +87,7 @@ pub fn decode(bytes: BitArray, max_frame_size: Int) -> Decoded {
             _partial -> NeedMoreData
           }
       }
+
     _partial -> NeedMoreData
   }
 }
@@ -111,7 +113,7 @@ fn decode_payload(
 
   case frame_type {
     0x0 -> {
-      use <- require_stream(stream_id)
+      use <- require_nonzero_stream_id(stream_id)
       use content <- unpad(padded, payload)
 
       let payload_length = bit_array.byte_size(payload)
@@ -125,10 +127,14 @@ fn decode_payload(
         rest,
       )
     }
+
     0x1 -> {
-      use <- require_stream(stream_id)
+      use <- require_nonzero_stream_id(stream_id)
       use content <- unpad(padded, payload)
-      use dependency, fragment <- priority_fields(priority_flag == 1, content)
+      use dependency, fragment <- decode_priority_fields(
+        priority_flag == 1,
+        content,
+      )
       Decoded(
         Headers(
           stream_id:,
@@ -140,27 +146,31 @@ fn decode_payload(
         rest,
       )
     }
+
     0x2 -> {
-      use <- require_stream(stream_id)
+      use <- require_nonzero_stream_id(stream_id)
       case payload {
         <<_exclusive:1, dependency:31, _weight:8>> ->
           Decoded(Priority(stream_id:, dependency:), rest)
         _payload -> StreamError(stream_id, FrameSizeError, rest)
       }
     }
+
     0x3 -> {
-      use <- require_stream(stream_id)
+      use <- require_nonzero_stream_id(stream_id)
       case payload {
         <<code:32>> ->
           Decoded(RstStream(stream_id:, error: decode_error_code(code)), rest)
         _payload -> ConnectionError(FrameSizeError)
       }
     }
+
     0x4 -> {
-      use <- require_connection(stream_id)
+      use <- require_zero_stream_id(stream_id)
       case end_stream_or_ack, payload {
         True, <<>> -> Decoded(Settings(ack: True, settings: []), rest)
         True, _payload -> ConnectionError(FrameSizeError)
+
         False, _payload ->
           case decode_settings(payload, []) {
             Ok(settings) -> Decoded(Settings(ack: False, settings:), rest)
@@ -168,8 +178,9 @@ fn decode_payload(
           }
       }
     }
+
     0x5 -> {
-      use <- require_stream(stream_id)
+      use <- require_nonzero_stream_id(stream_id)
       use content <- unpad(padded, payload)
       case content {
         <<_reserved:1, promised_stream_id:31, fragment:bits>> ->
@@ -177,33 +188,38 @@ fn decode_payload(
         _content -> ConnectionError(FrameSizeError)
       }
     }
+
     0x6 -> {
-      use <- require_connection(stream_id)
+      use <- require_zero_stream_id(stream_id)
       case payload {
         <<_opaque:bytes-size(8)>> ->
           Decoded(Ping(ack: end_stream_or_ack, data: payload), rest)
         _payload -> ConnectionError(FrameSizeError)
       }
     }
+
     0x7 -> {
-      use <- require_connection(stream_id)
+      use <- require_zero_stream_id(stream_id)
       case payload {
         <<_reserved:1, last_stream_id:31, code:32, debug:bits>> ->
           Decoded(
             Goaway(last_stream_id:, error: decode_error_code(code), debug:),
             rest,
           )
+
         _payload -> ConnectionError(FrameSizeError)
       }
     }
+
     0x8 ->
       case payload {
         <<_reserved:1, increment:31>> ->
           Decoded(WindowUpdate(stream_id:, increment:), rest)
         _payload -> ConnectionError(FrameSizeError)
       }
+
     0x9 -> {
-      use <- require_stream(stream_id)
+      use <- require_nonzero_stream_id(stream_id)
       Decoded(
         Continuation(
           stream_id:,
@@ -213,18 +229,22 @@ fn decode_payload(
         rest,
       )
     }
+
     frame_type -> Decoded(Unknown(stream_id:, frame_type:), rest)
   }
 }
 
-fn require_stream(stream_id: Int, decode: fn() -> Decoded) -> Decoded {
+fn require_nonzero_stream_id(
+  stream_id: Int,
+  decode: fn() -> Decoded,
+) -> Decoded {
   case stream_id {
     0 -> ConnectionError(ProtocolError)
     _stream_id -> decode()
   }
 }
 
-fn require_connection(stream_id: Int, decode: fn() -> Decoded) -> Decoded {
+fn require_zero_stream_id(stream_id: Int, decode: fn() -> Decoded) -> Decoded {
   case stream_id {
     0 -> decode()
     _stream_id -> ConnectionError(ProtocolError)
@@ -238,19 +258,22 @@ fn unpad(
 ) -> Decoded {
   case padded, payload {
     False, _payload -> decode(payload)
+
     True, <<pad_length:8, rest:bits>> ->
       case bit_array.byte_size(rest) - pad_length {
         content_size if content_size >= 0 -> {
           let assert <<content:bytes-size(content_size), _padding:bits>> = rest
           decode(content)
         }
+
         _negative -> ConnectionError(ProtocolError)
       }
+
     True, _payload -> ConnectionError(FrameSizeError)
   }
 }
 
-fn priority_fields(
+fn decode_priority_fields(
   present: Bool,
   content: BitArray,
   decode: fn(option.Option(Int), BitArray) -> Decoded,
@@ -269,12 +292,14 @@ fn decode_settings(
 ) -> Result(List(Setting), ErrorCode) {
   case payload {
     <<>> -> Ok(list.reverse(settings))
+
     <<identifier:16, value:32, payload:bits>> ->
       case decode_setting(identifier, value) {
         Ok(Some(setting)) -> decode_settings(payload, [setting, ..settings])
         Ok(None) -> decode_settings(payload, settings)
         Error(error) -> Error(error)
       }
+
     _payload -> Error(FrameSizeError)
   }
 }
@@ -308,43 +333,70 @@ pub fn encode(frame: Frame) -> BitArray {
       data_header(stream_id, end_stream, bit_array.byte_size(data)):bits,
       data:bits,
     >>
+
     Headers(stream_id:, end_stream:, end_headers:, dependency:, fragment:) ->
       case dependency {
-        None -> header(0x1, flags(end_stream, end_headers), stream_id, fragment)
+        None ->
+          encode_with_payload(
+            0x1,
+            encode_frame_flags(end_stream, end_headers),
+            stream_id,
+            fragment,
+          )
+
         Some(dependency) ->
-          header(
+          encode_with_payload(
             0x1,
             <<0:2, 1:1, 0:2, bit(end_headers):1, 0:1, bit(end_stream):1>>,
             stream_id,
             <<0:1, dependency:31, 15:8, fragment:bits>>,
           )
       }
+
     Priority(stream_id:, dependency:) ->
-      header(0x2, <<0>>, stream_id, <<0:1, dependency:31, 15:8>>)
+      encode_with_payload(0x2, <<0>>, stream_id, <<0:1, dependency:31, 15:8>>)
     RstStream(stream_id:, error:) ->
-      header(0x3, <<0>>, stream_id, <<encode_error_code(error):32>>)
+      encode_with_payload(0x3, <<0>>, stream_id, <<encode_error_code(error):32>>)
+
     Settings(ack:, settings:) ->
-      header(0x4, flags(ack, False), 0, encode_settings(settings))
+      encode_with_payload(
+        0x4,
+        encode_frame_flags(ack, False),
+        0,
+        encode_settings(settings),
+      )
+
     PushPromise(stream_id:, promised_stream_id:, fragment:) ->
-      header(0x5, flags(False, True), stream_id, <<
+      encode_with_payload(0x5, encode_frame_flags(False, True), stream_id, <<
         0:1,
         promised_stream_id:31,
         fragment:bits,
       >>)
-    Ping(ack:, data:) -> header(0x6, flags(ack, False), 0, data)
+
+    Ping(ack:, data:) ->
+      encode_with_payload(0x6, encode_frame_flags(ack, False), 0, data)
+
     Goaway(last_stream_id:, error:, debug:) ->
-      header(0x7, <<0>>, 0, <<
+      encode_with_payload(0x7, <<0>>, 0, <<
         0:1,
         last_stream_id:31,
         encode_error_code(error):32,
         debug:bits,
       >>)
+
     WindowUpdate(stream_id:, increment:) ->
-      header(0x8, <<0>>, stream_id, <<0:1, increment:31>>)
+      encode_with_payload(0x8, <<0>>, stream_id, <<0:1, increment:31>>)
+
     Continuation(stream_id:, end_headers:, fragment:) ->
-      header(0x9, flags(False, end_headers), stream_id, fragment)
+      encode_with_payload(
+        0x9,
+        encode_frame_flags(False, end_headers),
+        stream_id,
+        fragment,
+      )
+
     Unknown(stream_id:, frame_type:) ->
-      header(frame_type, <<0>>, stream_id, <<>>)
+      encode_with_payload(frame_type, <<0>>, stream_id, <<>>)
   }
 }
 
@@ -353,10 +405,16 @@ pub fn data_header(
   end_stream: Bool,
   payload_length: Int,
 ) -> BitArray {
-  <<payload_length:24, 0x0:8, flags(end_stream, False):bits, 0:1, stream_id:31>>
+  <<
+    payload_length:24,
+    0x0:8,
+    encode_frame_flags(end_stream, False):bits,
+    0:1,
+    stream_id:31,
+  >>
 }
 
-fn header(
+fn encode_with_payload(
   frame_type: Int,
   flags: BitArray,
   stream_id: Int,
@@ -372,7 +430,7 @@ fn header(
   >>
 }
 
-fn flags(end_stream_or_ack: Bool, end_headers: Bool) -> BitArray {
+fn encode_frame_flags(end_stream_or_ack: Bool, end_headers: Bool) -> BitArray {
   <<0:5, bit(end_headers):1, 0:1, bit(end_stream_or_ack):1>>
 }
 

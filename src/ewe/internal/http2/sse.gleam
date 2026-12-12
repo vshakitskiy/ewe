@@ -62,14 +62,16 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
     Exited(connection.LinkedProcessFailed(reason)) ->
       cleanup_session(session, connection.StoppedAbnormal(reason))
     LifecycleSignal(http2.Draining) -> finish_stream(session)
+
     UserMessage(message) -> {
       let handle = connection.Http2Sse(session.stream)
 
-      case
-        rescue.run_message_handler("server-sent events handler", fn() {
-          session.handler(handle, session.state, message)
-        })
-      {
+      let next = {
+        use <- rescue.run_message_handler("server-sent events handler")
+        session.handler(handle, session.state, message)
+      }
+
+      case next {
         connection.Continue(user_state: state, selector: messages) -> {
           let selector =
             option.map(messages, selector(session.stream, _))
@@ -77,6 +79,7 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
 
           loop(Session(..session, state:, selector:))
         }
+
         connection.Stop -> finish_stream(session)
         connection.StopAbnormal(reason) ->
           cleanup_session(session, connection.StoppedAbnormal(reason))
@@ -96,9 +99,10 @@ fn cleanup_session(
   session: Session(user_state, user_message),
   outcome: connection.Outcome,
 ) -> connection.Outcome {
-  rescue.run_and_log("server-sent events close handler", fn() {
+  {
+    use <- rescue.run_and_log("server-sent events close handler")
     session.on_close(session.state)
-  })
+  }
 
   outcome
 }

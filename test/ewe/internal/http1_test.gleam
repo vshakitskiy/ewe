@@ -15,10 +15,12 @@ fn shutdown_write(socket: socket.Socket) -> Nil
 fn receive_to_eof(socket: socket.Socket, acc: BitArray) -> String {
   case socket.receive_bytes(socket, 2000) {
     Ok(bytes) -> receive_to_eof(socket, bit_array.append(acc, bytes))
+
     Error(socket.Closed) -> {
       let assert Ok(text) = bit_array.to_string(acc)
       text
     }
+
     Error(socket.Timeout) -> panic as "connection stayed open"
     Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
   }
@@ -101,11 +103,14 @@ fn body_handler(
           let assert Ok(body) = bit_array.to_string(read.body)
           response.new(200) |> response.set_body(ewe.Text("read:" <> body))
         }
+
         Error(_error) -> response.new(400) |> response.set_body(ewe.Empty)
       }
+
     "/stream" ->
       response.new(200)
       |> ewe.stream_response(fn(writer) { ewe.finish_chunk(writer, <<"ok">>) })
+
     "/upgrade" ->
       ewe.websocket(
         request: req,
@@ -113,6 +118,7 @@ fn body_handler(
         handler: fn(_conn, state, _message) { ewe.continue(state) },
         on_close: fn(_state) { Nil },
       )
+
     "/partial" -> {
       let assert Ok(ewe.Chunk(<<"a">>, rest)) =
         ewe.read_body_chunk(req, max_chunk_bytes: 1, limit: 3)
@@ -120,6 +126,7 @@ fn body_handler(
       let assert Ok(text) = bit_array.to_string(read.body)
       response.new(200) |> response.set_body(ewe.Text(text))
     }
+
     "/reserved" ->
       response.Response(
         status: 200,
@@ -131,6 +138,7 @@ fn body_handler(
         ],
         body: ewe.Text("done"),
       )
+
     path -> response.new(200) |> response.set_body(ewe.Text(path))
   }
 }
@@ -357,6 +365,7 @@ fn read_prefix(socket: socket.Socket, prefix: BitArray, acc: BitArray) -> Nil {
     True -> {
       assert bit_array.starts_with(acc, prefix)
     }
+
     False -> {
       let assert Ok(data) = socket.receive_bytes(socket, 2000)
       read_prefix(socket, prefix, bit_array.append(acc, data))
@@ -400,6 +409,7 @@ pub fn chunked_body_reads_append_trailers_after_original_headers_test() -> Nil {
           assert read.body == <<"abc">>
           read.headers
         }
+
         _path -> {
           let assert Ok(ewe.Chunk(<<"abc">>, remaining)) =
             ewe.read_body_chunk(req, max_chunk_bytes: 3, limit: 3)

@@ -71,6 +71,7 @@ fn handle_message(
         dict.upsert(in: topics, update: topic, with: fn(clients) {
           case clients {
             Some(clients) -> [client, ..clients]
+
             None -> {
               logging.log(logging.Info, "Creating topic " <> topic)
               [client]
@@ -91,6 +92,7 @@ fn handle_message(
           logging.log(logging.Info, "Dropping topic " <> topic)
           dict.drop(topics, [topic])
         }
+
         Ok(clients) ->
           list.filter(clients, fn(subscribed) { subscribed != client })
           |> dict.insert(topics, topic, _)
@@ -105,9 +107,10 @@ fn handle_message(
         Ok(clients) -> {
           list.each(clients, process.send(_, message))
 
-          { "Published to " <> topic <> ", " <> client_count(clients) }
+          { "Published to " <> topic <> ", " <> describe_client_count(clients) }
           |> logging.log(logging.Info, _)
         }
+
         Error(Nil) ->
           logging.log(logging.Info, "Nobody is subscribed to " <> topic)
       }
@@ -117,7 +120,7 @@ fn handle_message(
   }
 }
 
-fn client_count(clients: List(process.Subject(message))) -> String {
+fn describe_client_count(clients: List(process.Subject(message))) -> String {
   case list.length(clients) {
     1 -> "1 client"
     count -> int.to_string(count) <> " clients"

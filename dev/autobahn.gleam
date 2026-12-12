@@ -41,11 +41,13 @@ fn echo_message(
         Ok(Nil) -> ewe.continue(state)
         Error(_send) -> ewe.stop()
       }
+
     ewe.BinaryFrame(data) ->
       case ewe.send_binary_frame(conn, data) {
         Ok(Nil) -> ewe.continue(state)
         Error(_send) -> ewe.stop()
       }
+
     ewe.UserMessage(_message) -> ewe.continue(state)
   }
 }

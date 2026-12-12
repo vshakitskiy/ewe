@@ -37,10 +37,12 @@ fn handle_request(
       response.new(200)
       |> response.set_header("content-type", content_type)
       |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(req.body)))
+
     Error(ewe.BodyTooLarge) ->
       response.new(413)
       |> response.set_header("content-type", "text/plain; charset=utf-8")
       |> response.set_body(ewe.Text("Body too large"))
+
     Error(ewe.InvalidBody) ->
       response.new(400)
       |> response.set_header("content-type", "text/plain; charset=utf-8")

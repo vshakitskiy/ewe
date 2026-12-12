@@ -67,6 +67,7 @@ pub fn on_init(
 
     let state = case transport, socket.negotiated_protocol(transport, socket) {
       socket.Ssl, Ok(<<"h2">>) -> detecting(OnlyHttp2)
+
       socket.Ssl, _protocol ->
         Http1(http1.State(
           handler:,
@@ -77,6 +78,7 @@ pub fn on_init(
           options: http1_options,
           date_cache: option.None,
         ))
+
       socket.Tcp, _protocol -> detecting(Http1OrHttp2)
     }
 
@@ -91,7 +93,8 @@ pub fn handle_message(
 ) -> tup.Next(State, connection.ConnectionMessage) {
   case state, message {
     Detecting(detection), tup.Incoming(data) ->
-      detect(detection, data, connection)
+      detect_protocol(detection, data, connection)
+
     Http1(state), tup.Incoming(data) ->
       http1.State(
         ..state,
@@ -99,15 +102,18 @@ pub fn handle_message(
       )
       |> http1.handle_message(connection)
       |> from_http1
+
     Http2(state), message ->
       http2.handle_message(state, message, connection)
       |> from_http2
     Detecting(..), tup.User(connection.IdleTimeout) -> stop_idle()
+
     Http1(state), tup.User(connection.IdleTimeout) ->
       case http1.rearm_idle_timer(state) {
         Ok(state) -> tup.continue(Http1(state))
         Error(Nil) -> stop_idle()
       }
+
     Detecting(..), tup.User(_message) | Http1(..), tup.User(_message) ->
       tup.continue(state)
   }
@@ -125,20 +131,23 @@ pub fn on_close(state: State) -> Nil {
   }
 }
 
-fn detect(
+fn detect_protocol(
   detection: Detection,
   data: BitArray,
   connection: tup.Connection,
 ) -> tup.Next(State, connection.ConnectionMessage) {
   let buffer = connection.append_buffer(detection.buffer, data)
+  let preface = detect_http2_preface(buffer)
 
-  case detection.allowed_protocols, sniff_preface(buffer) {
+  case detection.allowed_protocols, preface {
     _allowed_protocols, Http2Preface(remaining:) -> {
       let _cancelled = process.cancel_timer(detection.idle_timer)
       start_http2(connection, detection, remaining)
     }
+
     _allowed_protocols, NeedMoreData ->
       tup.continue(Detecting(Detection(..detection, buffer:)))
+
     Http1OrHttp2, NotHttp2 ->
       http1.State(
         handler: detection.handler,
@@ -151,6 +160,7 @@ fn detect(
       )
       |> http1.handle_message(connection)
       |> from_http1
+
     OnlyHttp2, NotHttp2 | _allowed_protocols, InvalidHttp2Preface -> {
       logging.log(
         logging.Debug,
@@ -220,10 +230,11 @@ pub type PrefaceDetection {
 
 const client_preface = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>
 
-pub fn sniff_preface(buffer: BitArray) -> PrefaceDetection {
+pub fn detect_http2_preface(buffer: BitArray) -> PrefaceDetection {
   case buffer {
     <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", remaining:bits>> ->
       Http2Preface(remaining:)
+
     _buffer ->
       case bit_array.starts_with(client_preface, buffer), buffer {
         True, _buffer -> NeedMoreData

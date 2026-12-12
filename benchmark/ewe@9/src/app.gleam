@@ -58,6 +58,7 @@ fn handle_request(
     http.Get, "/hello" ->
       response.new(200)
       |> response.set_body(ewe.Text("Hello, Joe!"))
+
     http.Post, "/echo" ->
       case ewe.read_body(request, 10_000_000) {
         Ok(req) ->
@@ -65,12 +66,15 @@ fn handle_request(
           |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(req.body)))
         Error(_error) -> response.new(400) |> response.set_body(ewe.Empty)
       }
+
     http.Post, "/echo/chunked" -> echo_chunked(request, bytes_tree.new())
+
     http.Get, "/stream" -> {
       use writer <- ewe.stream_response(response.new(200))
       use writer <- result.try(ewe.send_chunk(writer, <<"hello, ">>))
       ewe.finish_chunk(writer, <<"Joe!">>)
     }
+
     http.Get, "/stream/small" -> stream_burst(payload.small, small_count)
     http.Get, "/stream/big" -> stream_burst(payload.big, big_count)
     http.Get, "/sse" -> sse_burst(small_line, sse_events)
@@ -124,6 +128,7 @@ fn stream_chunks(
 ) -> Result(Nil, ewe.SendError) {
   case remaining {
     1 -> ewe.finish_chunk(writer, chunk)
+
     _remaining -> {
       use writer <- result.try(ewe.send_chunk(writer, chunk))
       stream_chunks(writer, chunk, remaining - 1)
@@ -150,6 +155,7 @@ fn sse_burst(data: String, count: Int) -> response.Response(ewe.Body) {
       case ewe.send_event(conn, ewe.event(data) |> ewe.event_name("tick")) {
         Error(_reason) -> ewe.stop()
         Ok(Nil) if n >= count -> ewe.stop()
+
         Ok(Nil) -> {
           process.send(subject, Tick(n + 1))
           ewe.continue(subject)

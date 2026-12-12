@@ -20,7 +20,12 @@ pub fn start(
 ) -> process.Pid {
   use <- process.spawn
 
-  case rescue.run(fn() { handler.respond(request) }) {
+  let handler_result = {
+    use <- rescue.run
+    handler.respond(request)
+  }
+
+  case handler_result {
     Ok(response) ->
       dispatch_response(
         connection_messages,
@@ -29,6 +34,7 @@ pub fn start(
         response,
         request.method,
       )
+
     Error(details) -> {
       logging.log(logging.Error, "Caught a crash in the handler: " <> details)
       process.send(
@@ -52,6 +58,7 @@ fn dispatch_response(
         connection_messages,
         connection.Http2Respond(stream_id, response),
       )
+
     connection.Websocket(connection.WebsocketSession(context:, handler:)), True
     -> {
       let lifecycle_signals = process.new_subject()
@@ -70,12 +77,14 @@ fn dispatch_response(
       )
       |> connection.Http2Websocket
       |> handler
-      |> exit_with
+      |> apply_session_outcome
     }
+
     connection.Streaming(connection.StreamHandler(handler:)), True -> {
       use writer <- with_stream_writer(commands, stream_id, response, None)
       handler(connection.Http2Writer(writer))
     }
+
     connection.Sse(connection.SseHandler(handler:)), True -> {
       let lifecycle_signals = process.new_subject()
       let response =
@@ -88,8 +97,9 @@ fn dispatch_response(
       )
 
       handler(connection.Http2Sse(http2.SseStream(writer:, lifecycle_signals:)))
-      |> exit_with
+      |> apply_session_outcome
     }
+
     connection.Bytes(_tree), True
     | connection.Text(_text), True
     | connection.Empty, True
@@ -111,7 +121,7 @@ fn may_send_response_content(status: Int, method: http.Method) -> Bool {
   && status != 304
 }
 
-fn exit_with(outcome: connection.Outcome) -> Nil {
+fn apply_session_outcome(outcome: connection.Outcome) -> Nil {
   case outcome {
     connection.Stopped -> Nil
     connection.StoppedAbnormal(reason) -> exit_worker(reason)
@@ -160,7 +170,7 @@ fn with_stream_writer(
     ),
   )
 
-  case from_ack(http2.receive_reply(ack_ref)) {
+  case write_result_from_ack(http2.receive_reply(ack_ref)) {
     Ok(Nil) ->
       on_writer_ready(http2.ResponseWriter(
         commands:,
@@ -168,6 +178,7 @@ fn with_stream_writer(
         ack:,
         ack_ref:,
       ))
+
     Error(_interrupted) -> Nil
   }
 }
@@ -178,7 +189,7 @@ pub fn write(
   end_stream: Bool,
 ) -> Result(Nil, http2.Interrupted) {
   queue_write(writer, data, end_stream)
-  from_ack(http2.receive_reply(writer.ack_ref))
+  write_result_from_ack(http2.receive_reply(writer.ack_ref))
 }
 
 pub fn write_within(
@@ -188,10 +199,10 @@ pub fn write_within(
   timeout_ms: Int,
 ) -> Result(Nil, http2.Interrupted) {
   queue_write(writer, data, end_stream)
-  from_ack(http2.receive_reply_within(writer.ack_ref, timeout_ms))
+  write_result_from_ack(http2.receive_reply_within(writer.ack_ref, timeout_ms))
 }
 
-fn from_ack(
+fn write_result_from_ack(
   ack: Result(http2.WriteAck, http2.Interrupted),
 ) -> Result(Nil, http2.Interrupted) {
   case ack {

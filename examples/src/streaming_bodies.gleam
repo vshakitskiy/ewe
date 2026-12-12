@@ -34,6 +34,7 @@ fn handle_request(
       int.parse(max_chunk_bytes)
       |> result.unwrap(16)
       |> handle_stream(req, _)
+
     _segments ->
       response.new(404)
       |> response.set_body(ewe.Empty)
@@ -79,7 +80,9 @@ fn echo_body(
       use writer <- result.try(ewe.send_chunk(writer, data))
       echo_body(request, writer, max_chunk_bytes)
     }
+
     Ok(ewe.Done(_request)) -> ewe.finish_response(writer)
+
     Error(_body_error) -> {
       logging.log(logging.Info, "Failed to read the request body.")
       ewe.finish_response(writer)
