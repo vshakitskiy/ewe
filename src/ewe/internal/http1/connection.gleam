@@ -46,8 +46,6 @@ pub type RequestBodyReader {
   )
 }
 
-pub const session_active_count = 100
-
 pub type RequestBodyFraming {
   Fixed(length: Int)
   Chunked

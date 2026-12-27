@@ -1,7 +1,8 @@
 import ewe/internal/connection
-import ewe/internal/http1
 import ewe/internal/http1/connection as http1_connection
+import ewe/internal/http1/session
 import ewe/internal/websocket
+import gleam/bit_array
 import gleam/bytes_tree
 import gleam/erlang/process
 import gleam/http
@@ -15,7 +16,7 @@ pub type HandshakeError {
   MissingUpgradeIntent
   WrongUpgradeProtocol
   UnsupportedVersion
-  MissingKey
+  InvalidKey
 }
 
 pub fn handshake_error_to_string(error: HandshakeError) -> String {
@@ -24,7 +25,7 @@ pub fn handshake_error_to_string(error: HandshakeError) -> String {
     MissingUpgradeIntent -> "the connection header does not request an upgrade"
     WrongUpgradeProtocol -> "the upgrade header does not name websocket"
     UnsupportedVersion -> "only sec-websocket-version 13 is supported"
-    MissingKey -> "missing sec-websocket-key header"
+    InvalidKey -> "expected one base64-encoded 16-byte sec-websocket-key"
   }
 }
 
@@ -55,13 +56,29 @@ pub fn handshake(
         option.Some(_other) | option.None -> Error(UnsupportedVersion)
       })
 
-      use key <- result.map(option.to_result(key, MissingKey))
+      use key <- result.try(option.to_result(key, InvalidKey))
+      use Nil <- result.map(validate_key(key))
 
       Handshake(
         accept_value: websocks.compute_accept(key),
         compression: websocket.compression(extensions),
       )
     }
+  }
+}
+
+fn validate_key(key: String) -> Result(Nil, HandshakeError) {
+  case <<key:utf8>> {
+    <<_encoded:bytes-size(22), "==">> ->
+      case bit_array.base64_decode(key) {
+        Ok(<<_nonce:bytes-size(16)>> as nonce) ->
+          case bit_array.base64_encode(nonce, True) == key {
+            True -> Ok(Nil)
+            False -> Error(InvalidKey)
+          }
+        _invalid -> Error(InvalidKey)
+      }
+    _invalid -> Error(InvalidKey)
   }
 }
 
@@ -76,7 +93,7 @@ pub fn run(
   ) -> connection.Next(user_state, user_message),
   on_close: fn(user_state) -> Nil,
 ) -> connection.Outcome {
-  case activate(conn) {
+  case session.activate(conn.transport, conn.socket) {
     Ok(Nil) ->
       websocket.run(
         socket_transport(conn),
@@ -95,7 +112,7 @@ pub fn run(
 
 fn socket_transport(
   conn: http1_connection.WebsocketConnection,
-) -> websocket.SessionTransport(http1.SocketEvent(user_message), user_message) {
+) -> websocket.SessionTransport(session.Message(user_message), user_message) {
   let send = fn(frame) {
     write(conn, frame) |> result.map_error(socket.describe_error)
   }
@@ -106,7 +123,7 @@ fn socket_transport(
         http1_connection.WebsocketConnection(..conn, context:),
       )
     },
-    selector: http1.socket_selector,
+    selector: session.selector(conn.transport, _),
     receive: fn(selector) { receive_socket_event(conn, selector) },
     send:,
     finish: send,
@@ -115,25 +132,14 @@ fn socket_transport(
 
 fn receive_socket_event(
   conn: http1_connection.WebsocketConnection,
-  selector: process.Selector(http1.SocketEvent(user_message)),
+  selector: process.Selector(session.Message(user_message)),
 ) -> websocket.Event(user_message) {
-  case process.selector_receive_forever(selector) {
-    http1.SocketData(data) -> websocket.Data(data, end_of_input: False)
-    http1.UserMessage(message) -> websocket.User(message)
-
-    http1.SocketPassive ->
-      case activate(conn) {
-        Ok(Nil) -> receive_socket_event(conn, selector)
-        Error(reason) -> websocket.Failed(socket.describe_error(reason))
-      }
-
-    http1.Exited(connection.LinkedProcessExitedNormally) ->
-      receive_socket_event(conn, selector)
-    http1.Exited(connection.ParentExited) -> websocket.Shutdown
-    http1.Closed -> websocket.Gone
-    http1.Failed(reason)
-    | http1.Exited(connection.LinkedProcessFailed(reason)) ->
-      websocket.Failed(reason)
+  case session.receive(conn.transport, conn.socket, selector) {
+    session.Data(data) -> websocket.Data(data, end_of_input: False)
+    session.User(message) -> websocket.User(message)
+    session.Shutdown -> websocket.Shutdown
+    session.Closed -> websocket.Gone
+    session.Failed(reason) -> websocket.Failed(reason)
   }
 }
 
@@ -164,10 +170,4 @@ fn write(
 ) -> Result(Nil, socket.SocketError) {
   bytes_tree.from_bit_array(frame)
   |> socket.send(conn.transport, conn.socket, _)
-}
-
-fn activate(
-  conn: http1_connection.WebsocketConnection,
-) -> Result(Nil, socket.SocketError) {
-  http1.activate_socket_batch(conn.transport, conn.socket)
 }

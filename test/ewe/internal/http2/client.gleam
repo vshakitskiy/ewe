@@ -282,7 +282,7 @@ fn collect_response(
   }
 }
 
-fn decode_block(
+pub fn decode_block(
   client: Client,
   fragments: List(BitArray),
   end_headers: Bool,

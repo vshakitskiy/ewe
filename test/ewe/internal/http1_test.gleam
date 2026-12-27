@@ -220,6 +220,67 @@ pub fn reserved_response_fields_are_generated_by_the_server_test() -> Nil {
   assert !string.contains(wire, "yesterday")
 }
 
+pub fn sse_completion_restores_passive_reads_for_pipelined_bodies_test() -> Nil {
+  let reading = process.new_subject()
+  let port =
+    serve(fn(req) {
+      case req.path {
+        "/events" ->
+          response.new(200)
+          |> ewe.sse(
+            on_init: fn(_conn, selector) {
+              let stop = process.new_subject()
+              process.send(stop, Nil)
+              #(Nil, process.select(selector, stop))
+            },
+            handler: fn(_conn, _state, _stop) { ewe.stop() },
+            on_close: fn(_state) { Nil },
+          )
+        _path -> {
+          process.send(reading, Nil)
+          body_handler(req)
+        }
+      }
+    })
+  let assert Ok(socket) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(socket, <<
+      "GET /events HTTP/1.1\r\nHost: a\r\n\r\n",
+      "POST /read HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nConnection: close\r\n\r\na",
+    >>)
+  let assert Ok(Nil) = process.receive(reading, 2000)
+  let assert Ok(Nil) = socket.send(socket, <<"bc">>)
+  let wire = receive_to_eof(socket, <<>>)
+  assert string.contains(wire, "\r\n0\r\n\r\nHTTP/1.1 200")
+  assert string.ends_with(wire, "read:abc")
+}
+
+pub fn websocket_upgrade_requires_http11_and_one_valid_key_test() -> Nil {
+  let port = serve(body_handler)
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  list.each(
+    [
+      #("1.0", key),
+      #("1.1", "YQ=="),
+      #("1.1", "dGhlIHNhbXBsZSBub25jZQ"),
+      #("1.1", "!GhlIHNhbXBsZSBub25jZQ=="),
+      #("1.1", key <> "\r\nSec-WebSocket-Key: " <> key),
+    ],
+    fn(fixture) {
+      let #(version, value) = fixture
+      let assert Ok(socket) = socket.connect(port)
+      let assert Ok(Nil) =
+        socket.send(socket, <<
+          "GET /upgrade HTTP/", version:utf8,
+          "\r\nHost: localhost\r\nConnection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Key: ",
+          value:utf8, "\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        >>)
+      let wire = receive_to_eof(socket, <<>>)
+      assert string.starts_with(wire, "HTTP/1.1 400")
+    },
+  )
+}
+
 pub fn websocket_upgrade_without_a_request_body_returns_101_test() -> Nil {
   let port = serve(body_handler)
   let assert Ok(socket) = socket.connect(port)

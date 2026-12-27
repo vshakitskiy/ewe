@@ -4,6 +4,9 @@ import ewe/internal/field
 import ewe/internal/file
 import ewe/internal/http2/children
 import ewe/internal/http2/connection as http2
+import ewe/internal/http2/encoder.{
+  type ContentLength, Length, Omitted, Unknown, UnsafeHeader,
+}
 import ewe/internal/http2/frame
 import ewe/internal/http2/outbox
 import ewe/internal/http2/parser
@@ -103,6 +106,7 @@ type ShutdownState {
 type Stream {
   Stream(
     is_head_request: Bool,
+    expect_continue: Bool,
     outbound: OutboundState,
     inbound: InboundState,
     is_connect_request: Bool,
@@ -117,7 +121,7 @@ type Stream {
     files: List(connection.FileDescriptor),
     unread: bytes_tree.BytesTree,
     unread_body_bytes: Int,
-    reader: option.Option(process.Subject(http2.BodyEvent)),
+    reader: Reader,
     trailers: List(#(String, String)),
     content_length: option.Option(Int),
     received_body_bytes: Int,
@@ -128,6 +132,12 @@ type OutboundState {
   AwaitingResponse
   SendingData(outbox.Outbox)
   EndStreamQueued
+}
+
+type Reader {
+  NoReader
+  Waiting(http2.BodyReader)
+  ReadTimedOut
 }
 
 type InboundState {
@@ -571,23 +581,62 @@ fn content_length_mismatch(
 }
 
 fn reply_to_body_reader(state: State, stream_id: Int, stream: Stream) -> State {
-  let stream = case stream.reader, body_event(stream) {
-    Some(reader), Some(#(event, inbound)) -> {
-      process.send(reader, event)
+  let stream = case stream.reader {
+    NoReader -> stream
+    ReadTimedOut -> discard_request_body(stream)
+    Waiting(http2.TimedReader(_reply, deadline) as reader) ->
+      case monotonic_ms() >= deadline {
+        True -> {
+          http2.send_body_event(reader, http2.ReadFailed)
+          discard_request_body(stream)
+        }
+        False -> deliver_body_event(stream, reader)
+      }
+    Waiting(reader) -> deliver_body_event(stream, reader)
+  }
+
+  let #(state, stream) = case
+    stream.expect_continue,
+    stream.reader,
+    stream.outbound
+  {
+    True, Waiting(_reader), AwaitingResponse
+      if stream.received_body_bytes == 0
+    -> {
+      let state =
+        queue_field_block(state, stream_id, encoder.continue_fields(), False)
+      #(state, Stream(..stream, expect_continue: False))
+    }
+    _expect, _reader, _outbound -> #(state, stream)
+  }
+  let #(state, stream) = refill_stream_window(state, stream_id, stream)
+  update_or_remove_stream(state, stream_id, stream)
+}
+
+fn discard_request_body(stream: Stream) -> Stream {
+  Stream(
+    ..stream,
+    reader: ReadTimedOut,
+    unread: bytes_tree.new(),
+    unread_body_bytes: 0,
+    trailers: [],
+  )
+}
+
+fn deliver_body_event(stream: Stream, reader: http2.BodyReader) -> Stream {
+  case body_event(stream) {
+    None -> stream
+    Some(#(event, inbound)) -> {
+      http2.send_body_event(reader, event)
       Stream(
         ..stream,
         inbound:,
-        reader: None,
+        reader: NoReader,
         unread: bytes_tree.new(),
         unread_body_bytes: 0,
       )
     }
-
-    Some(_reader), None | None, _event -> stream
   }
-
-  let #(state, stream) = refill_stream_window(state, stream_id, stream)
-  update_or_remove_stream(state, stream_id, stream)
 }
 
 fn body_event(
@@ -627,15 +676,21 @@ fn refill_stream_window(
   let at_low_water =
     stream.recv_window <= state.options.recv_window_low_water_mark
 
-  case stream.inbound == Receiving && at_low_water && increment > 0 {
-    True -> #(
-      queue_wire_bytes(
-        state,
-        frame.encode(frame.WindowUpdate(stream_id, increment)),
-      ),
-      Stream(..stream, recv_window: target),
-    )
-
+  case
+    state.settings_acknowledged
+    && stream.inbound == Receiving
+    && stream.reader != ReadTimedOut
+    && at_low_water
+    && increment > 0
+  {
+    True -> {
+      let increment = int.min(increment, frame.max_window_size)
+      let update = frame.encode(frame.WindowUpdate(stream_id, increment))
+      #(
+        queue_wire_bytes(state, update),
+        Stream(..stream, recv_window: stream.recv_window + increment),
+      )
+    }
     False -> #(state, stream)
   }
 }
@@ -700,21 +755,23 @@ fn extend_field_block(
   end_headers: Bool,
   fragment: BitArray,
 ) -> Result(State, ConnectionStop) {
-  let block =
-    FieldBlock(..block, fragments: <<block.fragments:bits, fragment:bits>>)
-
-  let field_block_limit_exceeded =
-    bit_array.byte_size(block.fragments) > state.options.max_header_block_bytes
+  let size =
+    bit_array.byte_size(block.fragments) + bit_array.byte_size(fragment)
+  let exceeds_limit =
+    size > state.options.max_header_block_bytes
     || block.continuations > state.options.max_continuation_frames
 
-  case field_block_limit_exceeded {
+  case exceeds_limit {
     True -> Error(SendGoawayAndStop(state, frame.EnhanceYourCalm))
 
-    False ->
+    False -> {
+      let block =
+        FieldBlock(..block, fragments: <<block.fragments:bits, fragment:bits>>)
       case end_headers {
         False -> Ok(State(..state, phase: AwaitingContinuation(block)))
         True -> complete_field_block(state, block)
       }
+    }
   }
 }
 
@@ -747,25 +804,33 @@ fn decode_field_block(
   state: State,
   block: BitArray,
 ) -> Result(#(State, List(#(BitArray, BitArray)), Int), ConnectionStop) {
-  case alpacki.decode_header_block(block, state.decoder) {
-    Ok(alpacki.DecodedHeaderBlock(
-      headers:,
-      decoded_size:,
-      dynamic_table:,
-      remaining: <<>>,
-    )) -> {
-      let table_limit_exceeded =
-        alpacki.dynamic_max_size(dynamic_table) > state.decoder_table_size_limit
-
-      case table_limit_exceeded {
-        True -> Error(SendGoawayAndStop(state, frame.CompressionError))
-        False ->
+  case valid_table_size_updates(block, state.decoder_table_size_limit) {
+    False -> Error(SendGoawayAndStop(state, frame.CompressionError))
+    True ->
+      case alpacki.decode_header_block(block, state.decoder) {
+        Ok(alpacki.DecodedHeaderBlock(
+          headers:,
+          decoded_size:,
+          dynamic_table:,
+          remaining: <<>>,
+        )) ->
           Ok(#(State(..state, decoder: dynamic_table), headers, decoded_size))
-      }
-    }
 
-    Ok(alpacki.DecodedHeaderBlock(..)) | Error(_error) ->
-      Error(SendGoawayAndStop(state, frame.CompressionError))
+        Ok(alpacki.DecodedHeaderBlock(..)) | Error(_error) ->
+          Error(SendGoawayAndStop(state, frame.CompressionError))
+      }
+  }
+}
+
+fn valid_table_size_updates(block: BitArray, limit: Int) -> Bool {
+  case block {
+    <<0b001:3, _prefix:5, _rest:bits>> ->
+      case alpacki.decode_integer(block, prefix: 5) {
+        Ok(#(size, rest)) if size <= limit ->
+          valid_table_size_updates(rest, limit)
+        Ok(_excessive) | Error(_invalid) -> False
+      }
+    _fields -> True
   }
 }
 
@@ -840,6 +905,13 @@ fn start_request(
         Stream(
           ..new_stream(state, block.end_stream, Some(pid)),
           is_head_request: request.method == http.Head,
+          expect_continue: !block.end_stream
+            && content_length != Some(0)
+            && request.method != http.Connect
+            && list.any(request.headers, fn(header) {
+              header.0 == "expect"
+              && field.has_continue_expectation(<<header.1:utf8>>)
+            }),
           is_connect_request: request.method == http.Connect,
           content_length:,
         )
@@ -862,6 +934,7 @@ fn new_stream(
 ) -> Stream {
   Stream(
     is_head_request: False,
+    expect_continue: False,
     outbound: AwaitingResponse,
     inbound: case end_stream {
       True -> InputDelivered
@@ -877,7 +950,7 @@ fn new_stream(
     files: [],
     unread: bytes_tree.new(),
     unread_body_bytes: 0,
-    reader: None,
+    reader: NoReader,
     trailers: [],
     content_length: None,
     received_body_bytes: 0,
@@ -1074,19 +1147,25 @@ fn receive_settings_ack(state: State) -> State {
       }
       let delta =
         state.options.initial_window_size - state.local_initial_window_size
-      let streams =
-        dict.map_values(state.streams, fn(_stream_id, stream) {
-          Stream(..stream, recv_window: stream.recv_window + delta)
-        })
+      let state =
+        State(
+          ..state,
+          settings_acknowledged: True,
+          decoder:,
+          decoder_table_size_limit: limit,
+          local_initial_window_size: state.options.initial_window_size,
+        )
 
-      State(
-        ..state,
-        settings_acknowledged: True,
-        decoder:,
-        decoder_table_size_limit: limit,
-        local_initial_window_size: state.options.initial_window_size,
-        streams:,
-      )
+      use state, stream_id, stream <- dict.fold(state.streams, state)
+      let stream = Stream(..stream, recv_window: stream.recv_window + delta)
+      let #(state, stream) = case stream.reader {
+        NoReader if stream.recv_window == state.local_initial_window_size -> #(
+          state,
+          stream,
+        )
+        _reader -> refill_stream_window(state, stream_id, stream)
+      }
+      State(..state, streams: dict.insert(state.streams, stream_id, stream))
     }
   }
 }
@@ -1229,17 +1308,33 @@ fn receive_response(
 
 fn handle_command(state: State, command: http2.StreamCommand) -> State {
   case command {
-    http2.ReadBody(stream_id:, reply_to:) ->
+    http2.BodyReadTimedOut(stream_id) ->
       case dict.get(state.streams, stream_id) {
         Ok(stream) ->
+          update_or_remove_stream(
+            state,
+            stream_id,
+            discard_request_body(stream),
+          )
+        Error(Nil) -> state
+      }
+
+    http2.ReadBody(stream_id:, reader:) ->
+      case dict.get(state.streams, stream_id) {
+        Ok(Stream(reader: NoReader, ..) as stream) ->
           reply_to_body_reader(
             state,
             stream_id,
-            Stream(..stream, reader: Some(reply_to)),
+            Stream(..stream, reader: Waiting(reader)),
           )
 
+        Ok(_busy_or_expired) -> {
+          http2.send_body_event(reader, http2.ReadFailed)
+          state
+        }
+
         Error(Nil) -> {
-          process.send(reply_to, http2.DoneEvent([]))
+          http2.send_body_event(reader, http2.DoneEvent([]))
           state
         }
       }
@@ -1296,8 +1391,8 @@ fn respond(
 ) -> State {
   let status = response.status
 
-  case status {
-    _status if status < 200 || status > 599 -> {
+  case encoder.response_plan(status, stream.is_head_request) {
+    encoder.InvalidStatus -> {
       logging.log(
         logging.Error,
         "A handler answered with status " <> int.to_string(status),
@@ -1306,22 +1401,17 @@ fn respond(
       reset_stream(state, stream_id, frame.InternalError)
     }
 
-    204 -> no_content(state, stream_id, stream, response, Omitted)
-
-    205 ->
+    encoder.HeadersOnly(length) ->
+      no_content(state, stream_id, stream, response, length)
+    encoder.HeadResponse ->
       no_content(
         state,
         stream_id,
         stream,
         response,
-        content_length(stream, status, Length(0)),
+        encoder.head_length(response.body),
       )
-
-    304 -> no_content(state, stream_id, stream, response, Unknown)
-    _status if stream.is_head_request ->
-      no_content(state, stream_id, stream, response, head_length(response.body))
-
-    _status ->
+    encoder.SendBody ->
       case open_body(response.body, state.options.file_read_threshold) {
         Ok(#(pieces, size, files)) ->
           queue_response(
@@ -1331,7 +1421,7 @@ fn respond(
             status,
             response.headers,
             pieces,
-            content_length(stream, status, Length(size)),
+            Length(size),
           )
 
         Error(_file_error) -> {
@@ -1342,17 +1432,6 @@ fn respond(
           queue_response(state, stream_id, stream, 500, [], [], Length(0))
         }
       }
-  }
-}
-
-fn content_length(
-  stream: Stream,
-  status: Int,
-  length: ContentLength,
-) -> ContentLength {
-  case stream.is_connect_request && status >= 200 && status < 300 {
-    True -> Omitted
-    False -> length
   }
 }
 
@@ -1373,19 +1452,6 @@ fn no_content(
     [],
     length,
   )
-}
-
-fn head_length(body: connection.Body) -> ContentLength {
-  case body {
-    connection.Bytes(tree) -> Length(bytes_tree.byte_size(tree))
-    connection.Text(text) -> Length(string.byte_size(text))
-    connection.Empty -> Length(0)
-    connection.File(connection.OpenFile(length:, ..))
-    | connection.File(connection.PendingFile(length:, ..)) -> Length(length)
-    connection.Streaming(_streaming)
-    | connection.Sse(_sse)
-    | connection.Websocket(_websocket) -> Unknown
-  }
 }
 
 fn open_body(
@@ -1437,7 +1503,15 @@ fn queue_response(
   pieces: List(outbox.Piece),
   length: ContentLength,
 ) -> State {
-  case response_fields(status, response_headers, length, date()) {
+  case
+    encoder.response_fields(
+      status,
+      response_headers,
+      length,
+      stream.is_connect_request,
+      date(),
+    )
+  {
     Error(UnsafeHeader(name)) -> {
       log_unsafe_header(name)
 
@@ -1483,9 +1557,15 @@ fn start_streaming(
   lifecycle_signals: option.Option(process.Subject(http2.StreamLifecycleSignal)),
   ack: process.Subject(http2.WriteAck),
 ) -> State {
-  let length = content_length(stream, status, Unknown)
-
-  case response_fields(status, response_headers, length, date()) {
+  case
+    encoder.response_fields(
+      status,
+      response_headers,
+      Unknown,
+      stream.is_connect_request,
+      date(),
+    )
+  {
     Error(UnsafeHeader(name)) -> {
       log_unsafe_header(name)
 
@@ -1538,9 +1618,20 @@ fn queue_data(
     False -> outbox
   }
 
-  Stream(..stream, outbound: SendingData(outbox), pending_write_ack: Some(ack))
-  |> acknowledge_write_if_ready(state.options)
-  |> queue_data_frame_or_schedule(state, stream_id, _)
+  let stream =
+    Stream(
+      ..stream,
+      outbound: SendingData(outbox),
+      pending_write_ack: Some(ack),
+    )
+    |> acknowledge_write_if_ready(state.options)
+
+  case
+    end_stream && stream.send_window >= 0 && outbox.queued_bytes(outbox) == 0
+  {
+    True -> queue_empty_end_stream(state, stream_id, stream)
+    False -> queue_data_frame_or_schedule(state, stream_id, stream)
+  }
 }
 
 fn acknowledge_write_if_ready(
@@ -1630,30 +1721,35 @@ fn schedule_stream_if_sendable(
   stream_id: Int,
   stream: Stream,
 ) -> State {
-  let sendable = case stream.outbound {
-    SendingData(outbox) ->
-      case outbox.queued_bytes(outbox) {
-        0 -> outbox.is_input_ended(outbox)
-        _size -> stream.send_window > 0
+  case stream.outbound {
+    SendingData(outbox) if stream.send_window > 0 && !stream.scheduled ->
+      case outbox.queued_bytes(outbox), outbox.is_input_ended(outbox) {
+        0, True -> queue_empty_end_stream(state, stream_id, stream)
+        0, False -> update_or_remove_stream(state, stream_id, stream)
+        _size, _ended ->
+          State(
+            ..state,
+            ready_stream_ids: queue.push(state.ready_stream_ids, stream_id),
+            streams: dict.insert(
+              state.streams,
+              stream_id,
+              Stream(..stream, scheduled: True),
+            ),
+          )
       }
 
-    AwaitingResponse | EndStreamQueued -> False
+    _outbound -> update_or_remove_stream(state, stream_id, stream)
   }
+}
 
-  case sendable && !stream.scheduled {
-    True ->
-      State(
-        ..state,
-        ready_stream_ids: queue.push(state.ready_stream_ids, stream_id),
-        streams: dict.insert(
-          state.streams,
-          stream_id,
-          Stream(..stream, scheduled: True),
-        ),
-      )
-
-    False -> update_or_remove_stream(state, stream_id, stream)
-  }
+fn queue_empty_end_stream(
+  state: State,
+  stream_id: Int,
+  stream: Stream,
+) -> State {
+  state
+  |> queue_wire_bytes(frame.data_header(stream_id, True, 0))
+  |> mark_response_end_queued(stream_id, stream)
 }
 
 fn queue_data_frame_or_schedule(
@@ -1696,11 +1792,6 @@ fn queue_ready_data_frames(state: State, budget: Int) -> State {
                   state.ready_stream_ids,
                   stream_id,
                 ),
-                streams: dict.insert(
-                  state.streams,
-                  stream_id,
-                  Stream(..stream, scheduled: True),
-                ),
               )
 
             StreamBlocked ->
@@ -1735,18 +1826,12 @@ fn queue_data_frame(
     |> int.min(stream.send_window)
     |> int.min(state.peer_max_frame_size)
 
-  case outbox.queued_bytes(outbox), outbox.is_input_ended(outbox) {
-    0, True ->
-      state
-      |> queue_wire_bytes(frame.data_header(stream_id, True, 0))
-      |> mark_response_end_queued(stream_id, stream)
-      |> Processed(0)
+  case outbox.queued_bytes(outbox) {
+    0 -> StreamBlocked
+    _size if stream.send_window <= 0 -> StreamBlocked
+    _size if limit <= 0 -> ConnectionBlocked
 
-    0, False -> StreamBlocked
-    _size, _finished if stream.send_window <= 0 -> StreamBlocked
-    _size, _finished if limit <= 0 -> ConnectionBlocked
-
-    _size, _finished ->
+    _size ->
       case outbox.take(outbox, limit, file.read) {
         Error(_file_error) -> {
           logging.log(
@@ -1818,106 +1903,6 @@ fn schedule_output_resume(state: State) -> State {
       State(..state, resuming: True)
     }
   }
-}
-
-pub type ContentLength {
-  Length(Int)
-  Unknown
-  Omitted
-}
-
-pub type UnsafeHeader {
-  UnsafeHeader(name: String)
-}
-
-pub fn response_fields(
-  status: Int,
-  headers: List(#(String, String)),
-  content_length: ContentLength,
-  date: BitArray,
-) -> Result(List(alpacki.HeaderField), UnsafeHeader) {
-  use fields <- result.map(
-    list.try_fold(headers, [], fn(fields, header) {
-      case header.0, content_length {
-        ":" <> _name, _length
-        | "connection", _length
-        | "keep-alive", _length
-        | "proxy-connection", _length
-        | "transfer-encoding", _length
-        | "upgrade", _length
-        | "te", _length
-        | "date", _length
-        | "content-length", Length(_length)
-        | "content-length", Omitted
-        -> Ok(fields)
-
-        name, _length -> {
-          let name_check = field.find_forbidden_response_byte(name)
-          let value_check = field.find_forbidden_response_byte(header.1)
-
-          case name_check, value_check {
-            Error(Nil), Error(Nil) ->
-              Ok([response_field(name, header.1), ..fields])
-            _name, _value -> Error(UnsafeHeader(name))
-          }
-        }
-      }
-    }),
-  )
-
-  let fields = list.reverse(fields)
-
-  let fields = case content_length {
-    Length(length) -> [
-      response_field("content-length", int.to_string(length)),
-      ..fields
-    ]
-
-    Unknown | Omitted -> fields
-  }
-
-  [
-    response_field(":status", int.to_string(status)),
-    alpacki.HeaderField(<<"date">>, date, alpacki.WithIndexing),
-    ..fields
-  ]
-}
-
-fn response_field(name: String, value: String) -> alpacki.HeaderField {
-  let indexing = case name {
-    ":status"
-    | "accept-ranges"
-    | "access-control-allow-credentials"
-    | "access-control-allow-headers"
-    | "access-control-allow-methods"
-    | "access-control-allow-origin"
-    | "access-control-expose-headers"
-    | "access-control-max-age"
-    | "allow"
-    | "cache-control"
-    | "content-encoding"
-    | "content-language"
-    | "content-security-policy"
-    | "content-type"
-    | "cross-origin-embedder-policy"
-    | "cross-origin-opener-policy"
-    | "cross-origin-resource-policy"
-    | "link"
-    | "location"
-    | "permissions-policy"
-    | "referrer-policy"
-    | "server"
-    | "strict-transport-security"
-    | "trailer"
-    | "vary"
-    | "x-content-type-options"
-    | "x-frame-options"
-    | "x-xss-protection" -> alpacki.WithIndexing
-    "set-cookie" -> alpacki.NeverIndexed
-    _name -> alpacki.WithoutIndexing
-  }
-
-  alpacki.HeaderField(<<name:utf8>>, <<value:utf8>>, indexing)
 }
 
 fn queue_field_block(

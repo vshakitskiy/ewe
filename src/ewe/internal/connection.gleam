@@ -37,7 +37,7 @@ pub type Sse {
 
 pub type Websocket {
   WebsocketSession(
-    context: websocks.Context,
+    compression: option.Option(websocks.CompressionExtensions),
     handler: fn(WebsocketConnection) -> Outcome,
   )
 }

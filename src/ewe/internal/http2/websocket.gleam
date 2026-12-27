@@ -120,6 +120,7 @@ fn receive_stream_event(
   selector: process.Selector(Event(user_message)),
 ) -> websocket.Event(user_message) {
   case process.selector_receive_forever(selector) {
+    Body(http2.ReadFailed) -> websocket.Gone
     Body(http2.ChunkEvent(data)) -> {
       request_body_event(conn)
       websocket.Data(data, end_of_input: False)
@@ -140,7 +141,10 @@ fn receive_stream_event(
 fn request_body_event(conn: http2.WebsocketStream) -> Nil {
   process.send(
     conn.writer.commands,
-    http2.ReadBody(conn.writer.stream_id, conn.body_events),
+    http2.ReadBody(
+      conn.writer.stream_id,
+      http2.WebsocketReader(conn.body_events),
+    ),
   )
 }
 

@@ -100,6 +100,49 @@ pub fn ipv6_authority_test() -> Nil {
   assert request.port == Some(8443)
 }
 
+pub fn invalid_uri_hosts_are_rejected_test() -> Nil {
+  list.each(["a b", "a/b", "[bad]", "a%zz"], fn(host) {
+    let base = [#(":method", "GET"), #(":scheme", "https"), #(":path", "/")]
+    assert build(list.append(base, [#(":authority", host)]))
+      == Error(parser.InvalidAuthority)
+    assert build(list.append(base, [#("host", host)]))
+      == Error(parser.InvalidAuthority)
+  })
+}
+
+pub fn path_and_query_reject_invalid_target_bytes_test() -> Nil {
+  list.each(["/a b", "/a#b", "/a?b#c", "/a?b c", "/a\tq", "/a\u{7f}"], fn(path) {
+    assert build(get(path)) == Error(parser.InvalidPath)
+  })
+  assert build(get("/a%20b?q=%23")) |> result.is_ok
+  assert build([
+      #(":method", "OPTIONS"),
+      #(":scheme", "https"),
+      #(":authority", "example.com"),
+      #(":path", "*?q"),
+    ])
+    == Error(parser.InvalidPath)
+}
+
+pub fn connect_authority_must_agree_with_host_test() -> Nil {
+  let connect = [#(":method", "CONNECT"), #(":authority", "example.com:8443")]
+  assert build(list.append(connect, [#("host", "example.com:443")]))
+    == Error(parser.InvalidAuthority)
+  assert build(list.append(connect, [#("host", "EXAMPLE.COM:8443")]))
+    |> result.is_ok
+}
+
+pub fn extended_connect_requires_authority_even_with_host_test() -> Nil {
+  assert build([
+      #(":method", "CONNECT"),
+      #(":protocol", "websocket"),
+      #(":scheme", "https"),
+      #(":path", "/chat"),
+      #("host", "example.com"),
+    ])
+    == Error(parser.MissingPseudoHeader)
+}
+
 pub fn host_field_without_authority_test() -> Nil {
   let assert Ok(parser.DecodedRequest(request:, ..)) =
     build([
@@ -248,6 +291,29 @@ pub fn unknown_pseudo_header_is_malformed_test() -> Nil {
     == Error(parser.UnknownPseudoHeader)
 }
 
+pub fn request_headers_require_lowercase_tokens_test() -> Nil {
+  list.each(["x/y", "x,y", "x=y", "x@y", "x(y)"], fn(name) {
+    assert build(list.append(get("/"), [#(name, "v")]))
+      == Error(parser.InvalidFieldName)
+  })
+  assert build(list.append(get("/"), [#("az09!#$%&'*+-.^_`|~", "v")]))
+    |> result.is_ok
+}
+
+pub fn request_headers_reject_controls_and_preserve_utf8_test() -> Nil {
+  list.each(
+    ["a\u{1}b", "a\u{b}b", "a\u{1f}b", "a\u{7f}b", "é\u{7f}"],
+    fn(value) {
+      assert build(list.append(get("/"), [#("x", value)]))
+        == Error(parser.InvalidFieldValue)
+    },
+  )
+  let headers = [#("x", "café\t東京")]
+  let assert Ok(parser.DecodedRequest(request:, ..)) =
+    build(list.append(get("/"), headers))
+  assert request.headers == headers
+}
+
 pub fn field_name_rules_test() -> Nil {
   assert build(list.append(get("/"), [#("Upper", "v")]))
     == Error(parser.InvalidFieldName)
@@ -337,6 +403,10 @@ pub fn connection_specific_fields_are_malformed_test() -> Nil {
 
 pub fn te_accepts_trailers_and_rejects_other_values_test() -> Nil {
   assert build(list.append(get("/"), [#("te", "trailers")])) |> result.is_ok
+  assert build(list.append(get("/"), [#("te", "Trailers")])) |> result.is_ok
+  assert build(list.append(get("/"), [#("te", "TRAILERS")])) |> result.is_ok
+  assert build(list.append(get("/"), [#("te", "trailers, gzip")]))
+    == Error(parser.ConnectionSpecificField)
   assert build(list.append(get("/"), [#("te", "gzip")]))
     == Error(parser.ConnectionSpecificField)
 }

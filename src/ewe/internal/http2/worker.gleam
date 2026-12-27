@@ -1,15 +1,16 @@
 import ewe/internal/connection
 import ewe/internal/http2/connection as http2
+import ewe/internal/http2/encoder
 import ewe/internal/rescue
 import gleam/erlang/process
 import gleam/erlang/reference
 import gleam/http
 import gleam/http/request
 import gleam/http/response
-import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import logging
+import websocks
 
 pub fn start(
   connection_messages: process.Subject(connection.ConnectionMessage),
@@ -52,14 +53,10 @@ fn dispatch_response(
   response: response.Response(connection.Body),
   method: http.Method,
 ) -> Nil {
-  case response.body, may_send_response_content(response.status, method) {
-    _body, False ->
-      process.send(
-        connection_messages,
-        connection.Http2Respond(stream_id, response),
-      )
-
-    connection.Websocket(connection.WebsocketSession(context:, handler:)), True
+  let plan = encoder.response_plan(response.status, method == http.Head)
+  case response.body, plan {
+    connection.Websocket(connection.WebsocketSession(compression:, handler:)),
+      encoder.SendBody
     -> {
       let lifecycle_signals = process.new_subject()
       use writer <- with_stream_writer(
@@ -71,7 +68,7 @@ fn dispatch_response(
 
       http2.WebsocketStream(
         writer:,
-        context:,
+        context: websocks.create_context(compression, websocks.Server),
         body_events: process.new_subject(),
         lifecycle_signals:,
       )
@@ -80,15 +77,19 @@ fn dispatch_response(
       |> apply_session_outcome
     }
 
-    connection.Streaming(connection.StreamHandler(handler:)), True -> {
+    connection.Streaming(connection.StreamHandler(handler:)), encoder.SendBody
+    -> {
       use writer <- with_stream_writer(commands, stream_id, response, None)
       handler(connection.Http2Writer(writer))
     }
 
-    connection.Sse(connection.SseHandler(handler:)), True -> {
+    connection.Sse(connection.SseHandler(handler:)), encoder.SendBody -> {
       let lifecycle_signals = process.new_subject()
       let response =
-        response.Response(..response, headers: event_stream_headers(response))
+        response.Response(
+          ..response,
+          headers: encoder.event_stream_headers(response.headers),
+        )
       use writer <- with_stream_writer(
         commands,
         stream_id,
@@ -100,11 +101,7 @@ fn dispatch_response(
       |> apply_session_outcome
     }
 
-    connection.Bytes(_tree), True
-    | connection.Text(_text), True
-    | connection.Empty, True
-    | connection.File(_file), True
-    ->
+    _body, _plan ->
       process.send(
         connection_messages,
         connection.Http2Respond(stream_id, response),
@@ -112,35 +109,11 @@ fn dispatch_response(
   }
 }
 
-fn may_send_response_content(status: Int, method: http.Method) -> Bool {
-  method != http.Head
-  && status >= 200
-  && status <= 599
-  && status != 204
-  && status != 205
-  && status != 304
-}
-
 fn apply_session_outcome(outcome: connection.Outcome) -> Nil {
   case outcome {
     connection.Stopped -> Nil
     connection.StoppedAbnormal(reason) -> exit_worker(reason)
   }
-}
-
-fn event_stream_headers(
-  response: response.Response(connection.Body),
-) -> List(#(String, String)) {
-  let headers =
-    list.filter(response.headers, fn(header) {
-      header.0 != "content-type" && header.0 != "cache-control"
-    })
-
-  [
-    #("content-type", "text/event-stream"),
-    #("cache-control", "no-cache"),
-    ..headers
-  ]
 }
 
 fn with_stream_writer(

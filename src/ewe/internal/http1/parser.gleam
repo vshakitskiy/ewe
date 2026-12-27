@@ -21,10 +21,6 @@ const ascii_lower_a = 97
 
 const ascii_lower_z = 122
 
-const ascii_space = 32
-
-const ascii_delete = 127
-
 // Space plus the fixed-width HTTP-version.
 const version_suffix_size = 9
 
@@ -213,7 +209,7 @@ fn parse_request_line(
 
   use #(target, version) <- try_step(parse_target_version(target_and_version))
 
-  case valid_request_target(target) {
+  case target.valid_request_target(target) {
     True -> StepDone(#(method, target, version, remaining))
     False -> ParseError(BadTarget)
   }
@@ -328,7 +324,7 @@ fn resolve_target(
 ) -> ParseStep(#(String, option.Option(Int), String, option.Option(String))) {
   case method {
     http.Connect ->
-      case split_authority_host(target) {
+      case target.split_authority_host(target) {
         Ok(#(host, option.Some(_port) as port)) if host != <<>> -> {
           use _header_host <- try_step(resolve_host(version, header_host))
           case bit_array.to_string(host) {
@@ -431,7 +427,7 @@ fn split_authority(
 
   case bits {
     <<authority:bytes-size(position), origin:bits>> ->
-      case split_authority_host(authority) {
+      case target.split_authority_host(authority) {
         Ok(#(host, port)) if host != <<>> -> {
           use host <- try_step(decode_utf8_component(host, BadTarget))
 
@@ -481,7 +477,7 @@ pub type HeaderState {
     connection: ConnectionIntent,
     connection_upgrade: Bool,
     upgrade: option.Option(String),
-    websocket_key: option.Option(String),
+    websocket_keys: List(String),
     websocket_version: option.Option(String),
     websocket_extensions: option.Option(String),
     host: option.Option(#(String, option.Option(Int))),
@@ -496,7 +492,7 @@ pub fn initial_header_state() -> HeaderState {
     connection: NothingRequested,
     connection_upgrade: False,
     upgrade: option.None,
-    websocket_key: option.None,
+    websocket_keys: [],
     websocket_version: option.None,
     websocket_extensions: option.None,
     host: option.None,
@@ -549,7 +545,10 @@ fn complete_metadata(
   RequestMetadata(
     framing:,
     keep_alive:,
-    upgrade: resolve_upgrade(state),
+    upgrade: case version {
+      Http11 -> resolve_upgrade(state)
+      Http10 -> option.None
+    },
     expect_continue:,
   )
 }
@@ -558,7 +557,10 @@ fn resolve_upgrade(state: HeaderState) -> option.Option(http1.Upgrade) {
   case state.connection_upgrade, state.upgrade {
     True, option.Some("websocket") ->
       option.Some(http1.WebsocketUpgrade(
-        key: state.websocket_key,
+        key: case state.websocket_keys {
+          [key] -> option.Some(key)
+          _missing_or_duplicate -> option.None
+        },
         version: state.websocket_version,
         extensions: state.websocket_extensions,
       ))
@@ -681,10 +683,10 @@ fn record_header_metadata(
 
     "sec-websocket-key" ->
       StepDone(
-        HeaderState(
-          ..state,
-          websocket_key: option.Some(unsafe_to_string(value)),
-        ),
+        HeaderState(..state, websocket_keys: [
+          unsafe_to_string(value),
+          ..state.websocket_keys
+        ]),
       )
 
     "sec-websocket-version" ->
@@ -702,8 +704,7 @@ fn record_header_metadata(
 
     "expect" -> {
       let expect_continue =
-        state.expect_continue
-        || has_continue_expectation(field.lowercase_ascii(value))
+        state.expect_continue || field.has_continue_expectation(value)
       StepDone(HeaderState(..state, expect_continue:))
     }
 
@@ -712,7 +713,7 @@ fn record_header_metadata(
         option.Some(_host) -> ParseError(DuplicateHost)
 
         option.None ->
-          case split_authority_host(value) {
+          case target.split_authority_host(value) {
             Ok(#(host, port)) -> {
               let host = option.Some(#(unsafe_to_string(host), port))
               StepDone(HeaderState(..state, host:))
@@ -744,31 +745,6 @@ pub fn extract_line(
     NeedMore -> NeedMoreData
     LineTooLong -> ParseError(too_long)
     BadFraming -> ParseError(malformed)
-  }
-}
-
-fn has_continue_expectation(value: BitArray) -> Bool {
-  case value {
-    <<" ", rest:bits>> | <<"\t", rest:bits>> -> has_continue_expectation(rest)
-
-    <<"100-continue", rest:bits>> ->
-      case field.trim_ows(rest) {
-        <<>> | <<",", _remaining:bits>> -> True
-        remaining -> next_expectation(remaining, False)
-      }
-
-    _other -> next_expectation(value, False)
-  }
-}
-
-// Extension expectations can contain commas inside quoted values.
-fn next_expectation(value: BitArray, quoted: Bool) -> Bool {
-  case value {
-    <<",", rest:bits>> if !quoted -> has_continue_expectation(rest)
-    <<"\\", _escaped, rest:bits>> if quoted -> next_expectation(rest, quoted)
-    <<"\"", rest:bits>> -> next_expectation(rest, !quoted)
-    <<_byte, rest:bits>> -> next_expectation(rest, quoted)
-    _end -> False
   }
 }
 
@@ -860,23 +836,3 @@ fn is_request_field_value(value: BitArray) -> Bool
 
 @external(erlang, "ewe_ffi", "identity")
 fn unsafe_to_string(bits: BitArray) -> String
-
-fn valid_request_target(target: BitArray) -> Bool {
-  case target {
-    <<"#", _fragment:bits>> -> False
-    <<byte, rest:bits>> if byte > ascii_space && byte != ascii_delete ->
-      valid_request_target(rest)
-    <<>> -> True
-    _invalid -> False
-  }
-}
-
-fn split_authority_host(
-  value: BitArray,
-) -> Result(#(BitArray, option.Option(Int)), Nil) {
-  use parsed <- result.try(target.split_host_port(value))
-  case target.is_valid_uri_host(parsed.0) {
-    True -> Ok(parsed)
-    False -> Error(Nil)
-  }
-}

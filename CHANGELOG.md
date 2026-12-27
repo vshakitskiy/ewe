@@ -12,6 +12,11 @@
   unresponsive workers when it closes.
 - Fix HTTP/2 shutdown skipping the drain timeout and leaving SSE and WebSocket
   sessions open after a client `GOAWAY`.
+- Support `Expect: 100-continue` over HTTP/2.
+- Reject more cases of invalid HTTP/2 request headers, authorities and paths.
+- Require `:authority` for extended `CONNECT` and reject conflicting `Host`
+  values on HTTP/2 `CONNECT` requests.
+- Accept `TE: trailers` case-insensitively over HTTP/2.
 
 ## v9.0.0 - 30.09.2026
 

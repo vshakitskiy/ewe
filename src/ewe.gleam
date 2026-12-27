@@ -1974,13 +1974,11 @@ pub fn websocket(
     connection.Http1(conn) ->
       case http1_websocket.handshake(request.method, conn) {
         Ok(http1_websocket.Handshake(accept_value:, compression:)) -> {
-          let context = websocks.create_context(compression, websocks.Server)
-
           response.Response(
             status: 101,
             headers: handshake_headers(accept_value, compression),
             body: Websocket(connection.WebsocketSession(
-              context:,
+              compression:,
               handler: socket,
             )),
           )
@@ -2000,13 +1998,11 @@ pub fn websocket(
     connection.Http2(conn) ->
       case http2_websocket.handshake(request, conn.connect_protocol) {
         Ok(http2_websocket.Handshake(compression:)) -> {
-          let context = websocks.create_context(compression, websocks.Server)
-
           response.Response(
             status: 200,
             headers: extension_headers(compression),
             body: Websocket(connection.WebsocketSession(
-              context:,
+              compression:,
               handler: socket,
             )),
           )

@@ -30,10 +30,6 @@
     recv_or_exit/1,
     recv_or_exit/2,
 
-    % Socket events
-    socket_payload/1,
-    socket_error_reason/1,
-
     % File operations
     file_stat/1,
     file_open/1,
@@ -52,7 +48,6 @@
     find_question/1,
     find_close_bracket/1,
     find_authority_end/1,
-    has_userinfo/1,
     split_query/1,
     is_ipv6_literal/1,
 
@@ -66,6 +61,8 @@
     lowercase_ascii/1,
     trim_whitespace/1,
     is_request_field_value/1,
+    is_http2_header_name/1,
+    is_http2_header_value/1,
     is_field_name/1,
     is_field_value/1,
 
@@ -144,7 +141,6 @@ init() ->
   register_pattern(comma, <<",">>),
   register_pattern(close_bracket, <<"]">>),
   register_pattern(authority_end, [<<"/">>, <<"?">>]),
-  register_pattern(at, <<"@">>),
   register_pattern(unsafe_header, [<<"\r">>, <<"\n">>, <<0>>]),
   register_pattern(break, [<<"\r\n">>, <<"\r">>, <<"\n">>]),
 
@@ -265,17 +261,6 @@ classify_exit(ewe_stream_reset) ->
   ewe_stream_reset;
 classify_exit(_Reason) ->
   ewe_connection_closed.
-
-% Socket events
-
-%% Extracts the payload from a socket event.
-socket_payload({_Tag, _Socket, Data}) ->
-  Data.
-
-%% Converts the reason in a socket error event to the tup/socket error
-%% representation.
-socket_error_reason({_Tag, _Socket, Reason}) ->
-  tup_socket_ffi:reason(Reason).
 
 % File operations
 
@@ -428,13 +413,6 @@ find(Bin, Key) ->
     {Pos, _Len} ->
       {ok, Pos}
   end.
-
-%% Detects user information in a URI authority by looking for '@'.
-%%
-%%     user:password@example.com
-%%                  ^
-has_userinfo(Authority) ->
-  binary:match(Authority, pattern(at)) =/= nomatch.
 
 %% Separates a request target into its path and query at the first '?'.
 %%
@@ -684,6 +662,27 @@ request_value_bytes(<<>>) ->
   true;
 request_value_bytes(_Invalid) ->
   false.
+
+is_http2_header_name(Name) ->
+  Name =/= <<>> andalso header_name_bytes(Name).
+
+header_name_bytes(<<Byte, Rest/binary>>)
+  when Byte >= $a, Byte =< $z; Byte >= $0, Byte =< $9;
+       Byte =:= $!; Byte =:= $#; Byte =:= $$; Byte =:= $%; Byte =:= $&;
+       Byte =:= $'; Byte =:= $*; Byte =:= $+; Byte =:= $-; Byte =:= $.;
+       Byte =:= $^; Byte =:= $_; Byte =:= $`; Byte =:= $|; Byte =:= $~ ->
+  header_name_bytes(Rest);
+header_name_bytes(<<>>) ->
+  true;
+header_name_bytes(_Invalid) ->
+  false.
+
+is_http2_header_value(<<>>) ->
+  true;
+is_http2_header_value(Value) ->
+  not ?IS_HTTP_OWS_BYTE(binary:first(Value))
+  andalso not ?IS_HTTP_OWS_BYTE(binary:last(Value))
+  andalso request_value_bytes(Value).
 
 %% Checks regular HTTP/2 field names against the minimal byte restrictions in
 %% RFC 9113, section 8.2.1: nonempty, visible ASCII without uppercase letters or

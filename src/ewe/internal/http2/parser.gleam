@@ -1,3 +1,4 @@
+import ewe/internal/field
 import ewe/internal/target
 import gleam/http
 import gleam/http/request.{Request}
@@ -63,8 +64,8 @@ pub fn parse_request_fields(
         None, None -> Ok(Nil)
         _scheme, _path -> Error(UnexpectedPseudoHeader)
       })
-      use authority <- result.try(required(section.authority))
-      use #(host, port) <- result.try(parse_authority(authority))
+      use _authority <- result.try(required(section.authority))
+      use #(host, port) <- result.try(resolve_authority(section, scheme))
       use Nil <- result.try(reject_content_length(section.content_length))
 
       case port {
@@ -87,6 +88,7 @@ pub fn parse_request_fields(
     }
 
     http.Connect, Some(_protocol) if extended_connect -> {
+      use _authority <- result.try(required(section.authority))
       use Nil <- result.try(reject_content_length(section.content_length))
       use request <- result.map(build_request_from_fields(section, method))
       DecodedRequest(request:, content_length: None, protocol:)
@@ -131,14 +133,20 @@ fn build_request_from_fields(
     _scheme -> Error(UnsupportedScheme)
   })
   use path_and_query <- result.try(required(section.path_and_query))
-  let #(path, query) = case split_query(unsafe_to_string(path_and_query)) {
+  let origin = unsafe_to_string(path_and_query)
+  use Nil <- result.try(
+    case
+      target.has_request_path_form(method, origin)
+      && target.valid_request_target(path_and_query)
+    {
+      True -> Ok(Nil)
+      False -> Error(InvalidPath)
+    },
+  )
+  let #(path, query) = case split_query(origin) {
     Ok(#(path, query)) -> #(path, Some(query))
-    Error(Nil) -> #(unsafe_to_string(path_and_query), None)
+    Error(Nil) -> #(origin, None)
   }
-  use Nil <- result.try(case target.has_request_path_form(method, path) {
-    True -> Ok(Nil)
-    False -> Error(InvalidPath)
-  })
   use #(host, port) <- result.map(resolve_authority(section, scheme))
 
   Request(
@@ -193,9 +201,9 @@ fn default_port(scheme: http.Scheme) -> Int {
 fn parse_authority(
   authority: BitArray,
 ) -> Result(#(String, option.Option(Int)), Malformed) {
-  case target.split_nonempty_authority(authority) {
-    Ok(#(host, port)) -> Ok(#(unsafe_to_string(host), port))
-    Error(Nil) -> Error(InvalidAuthority)
+  case target.split_authority_host(authority) {
+    Ok(#(host, port)) if host != <<>> -> Ok(#(unsafe_to_string(host), port))
+    Ok(_empty_host) | Error(Nil) -> Error(InvalidAuthority)
   }
 }
 
@@ -232,7 +240,7 @@ fn add_field(
 
   case name {
     <<":", _pseudo:bits>> -> add_pseudo_field(section, name, value)
-    _regular -> add_regular_field(section, name, value)
+    _regular -> add_regular_field(section, name, value, Header)
   }
 }
 
@@ -295,12 +303,18 @@ fn set_unique_pseudo_field(
   }
 }
 
+type FieldKind {
+  Header
+  Trailer
+}
+
 fn add_regular_field(
   section: FieldSection,
   name: BitArray,
   value: BitArray,
+  kind: FieldKind,
 ) -> Result(FieldSection, Malformed) {
-  use #(name, value) <- result.try(validate_field(name, value))
+  use #(name, value) <- result.try(validate_field(name, value, kind))
   let section = FieldSection(..section, seen_regular_field: True)
 
   case name {
@@ -309,7 +323,14 @@ fn add_regular_field(
     | "proxy-connection"
     | "transfer-encoding"
     | "upgrade" -> Error(ConnectionSpecificField)
-    "te" if value != "trailers" -> Error(ConnectionSpecificField)
+    "te" if value != "trailers" ->
+      case
+        kind == Header
+        && field.lowercase_ascii(<<value:utf8>>) == <<"trailers">>
+      {
+        True -> Ok(push_header(section, name, value))
+        False -> Error(ConnectionSpecificField)
+      }
     "cookie" -> Ok(FieldSection(..section, cookies: [value, ..section.cookies]))
 
     "content-length" ->
@@ -353,7 +374,7 @@ pub fn parse_trailer_fields(
     list.try_fold(fields, empty_section(), fn(section, field) {
       case field {
         #(<<":", _pseudo:bits>>, _value) -> Error(UnknownPseudoHeader)
-        #(name, value) -> add_regular_field(section, name, value)
+        #(name, value) -> add_regular_field(section, name, value, Trailer)
       }
     }),
   )
@@ -364,8 +385,17 @@ pub fn parse_trailer_fields(
 fn validate_field(
   name: BitArray,
   value: BitArray,
+  kind: FieldKind,
 ) -> Result(#(String, String), Malformed) {
-  case is_http2_field_name(name), is_http2_field_value(value) {
+  let valid_name = case kind {
+    Header -> is_http2_header_name(name)
+    Trailer -> is_http2_field_name(name)
+  }
+  let valid_value = case kind {
+    Header -> is_http2_header_value(value)
+    Trailer -> is_http2_field_value(value)
+  }
+  case valid_name, valid_value {
     True, True -> Ok(#(unsafe_to_string(name), unsafe_to_string(value)))
     False, _value -> Error(InvalidFieldName)
     True, False -> Error(InvalidFieldValue)
@@ -402,3 +432,9 @@ fn is_http2_field_name(name: BitArray) -> Bool
 
 @external(erlang, "ewe_ffi", "is_field_value")
 fn is_http2_field_value(value: BitArray) -> Bool
+
+@external(erlang, "ewe_ffi", "is_http2_header_name")
+fn is_http2_header_name(name: BitArray) -> Bool
+
+@external(erlang, "ewe_ffi", "is_http2_header_value")
+fn is_http2_header_value(value: BitArray) -> Bool

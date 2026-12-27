@@ -55,7 +55,7 @@ pub type ResponseBodyPlan {
     framing: http1.StreamFraming,
   )
   WebsocketBody(
-    context: websocks.Context,
+    compression: option.Option(websocks.CompressionExtensions),
     handler: fn(connection.WebsocketConnection) -> connection.Outcome,
   )
 }
@@ -95,14 +95,18 @@ pub fn encode_response(
       with_content_length(state, status, keep_alive, 0, NoBody)
     }
 
-    connection.Websocket(connection.WebsocketSession(context:, handler:)),
+    connection.Websocket(connection.WebsocketSession(compression:, handler:)),
       _status
     -> {
       let head =
         bytes_tree.append(state.header_lines, <<"\r\n">>)
         |> bytes_tree.prepend(status_line(status))
 
-      Encoded(head, http1.CloseAfterResponse, WebsocketBody(context:, handler:))
+      Encoded(
+        head,
+        http1.CloseAfterResponse,
+        WebsocketBody(compression:, handler:),
+      )
     }
 
     body, 204 | body, 304 -> bodyless(state, status, keep_alive, body)

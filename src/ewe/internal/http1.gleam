@@ -6,8 +6,6 @@ import ewe/internal/http1/parser
 import ewe/internal/rescue
 import gleam/bit_array
 import gleam/bytes_tree
-import gleam/dynamic
-import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/http
 import gleam/http/request
@@ -19,6 +17,7 @@ import gleam/result
 import logging
 import tup
 import tup/socket
+import websocks
 
 pub type State {
   State(
@@ -321,11 +320,12 @@ fn send_response(
       }
     }
 
-    encoder.WebsocketBody(context:, handler: websocket_handler) -> {
+    encoder.WebsocketBody(compression:, handler: websocket_handler) -> {
       let _cancelled = process.cancel_timer(state.idle_timer)
       let _timeout = process.receive(state.connection_messages, 0)
       use Nil <- result.try(socket.send(transport, socket, head))
 
+      let context = websocks.create_context(compression, websocks.Server)
       let outcome =
         http1.WebsocketConnection(transport:, socket:, context:)
         |> connection.Http1Websocket
@@ -913,64 +913,6 @@ fn take_chunk_prefix(
       }
   }
 }
-
-pub type SocketEvent(user_message) {
-  UserMessage(user_message)
-  SocketData(BitArray)
-  Closed
-  Failed(reason: String)
-  SocketPassive
-  Exited(connection.Exit)
-}
-
-pub fn socket_selector(
-  messages: process.Selector(user_message),
-) -> process.Selector(SocketEvent(user_message)) {
-  process.map_selector(messages, UserMessage)
-  |> process.select_record(atom.create("tcp"), 2, socket_data_event)
-  |> process.select_record(atom.create("ssl"), 2, socket_data_event)
-  |> process.select_record(atom.create("tcp_closed"), 1, socket_closed_event)
-  |> process.select_record(atom.create("ssl_closed"), 1, socket_closed_event)
-  |> process.select_record(atom.create("tcp_error"), 2, socket_error_event)
-  |> process.select_record(atom.create("ssl_error"), 2, socket_error_event)
-  |> process.select_record(atom.create("tcp_passive"), 1, socket_passive)
-  |> process.select_record(atom.create("ssl_passive"), 1, socket_passive)
-  |> connection.select_exits(Exited)
-}
-
-fn socket_data_event(record: dynamic.Dynamic) -> SocketEvent(user_message) {
-  SocketData(socket_payload(record))
-}
-
-fn socket_closed_event(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
-  Closed
-}
-
-fn socket_error_event(record: dynamic.Dynamic) -> SocketEvent(user_message) {
-  socket_error_reason(record)
-  |> socket.describe_error
-  |> Failed
-}
-
-fn socket_passive(_record: dynamic.Dynamic) -> SocketEvent(user_message) {
-  SocketPassive
-}
-
-pub fn activate_socket_batch(
-  transport: socket.Transport,
-  socket: socket.Socket,
-) -> Result(Nil, socket.SocketError) {
-  socket.set_options(transport, socket, [
-    socket.Active(socket.Packets(http1.session_active_count)),
-  ])
-  |> result.replace_error(socket.Closed)
-}
-
-@external(erlang, "ewe_ffi", "socket_error_reason")
-fn socket_error_reason(record: dynamic.Dynamic) -> socket.SocketError
-
-@external(erlang, "ewe_ffi", "socket_payload")
-fn socket_payload(record: dynamic.Dynamic) -> BitArray
 
 @external(erlang, "ewe_ffi", "valid_chunk_extensions")
 fn valid_chunk_extensions(bits: BitArray) -> Bool

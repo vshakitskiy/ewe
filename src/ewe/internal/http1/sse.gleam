@@ -1,7 +1,7 @@
 import ewe/internal/connection
-import ewe/internal/http1
 import ewe/internal/http1/connection as http1_connection
 import ewe/internal/http1/encoder
+import ewe/internal/http1/session as socket_session
 import ewe/internal/rescue
 import ewe/internal/sse
 import gleam/erlang/process
@@ -14,7 +14,7 @@ type Session(user_state, user_message) {
     handler: fn(connection.SseConnection, user_state, user_message) ->
       connection.Next(user_state, user_message),
     on_close: fn(user_state) -> Nil,
-    selector: process.Selector(http1.SocketEvent(user_message)),
+    selector: process.Selector(socket_session.Message(user_message)),
     state: user_state,
     input_state: InputState,
   )
@@ -40,37 +40,33 @@ pub fn run(
       session_connection:,
       handler:,
       on_close:,
-      selector: http1.socket_selector(messages),
+      selector: socket_session.selector(session_connection.transport, messages),
       state:,
       input_state: NoInputReceived,
     )
 
-  case activate(session_connection) {
+  case
+    socket_session.activate(
+      session_connection.transport,
+      session_connection.socket,
+    )
+  {
     Ok(Nil) -> loop(session)
     Error(reason) -> socket_failed(session, reason)
   }
 }
 
 fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
-  case process.selector_receive_forever(session.selector) {
-    http1.SocketData(_data) ->
+  let conn = session.session_connection
+  case socket_session.receive(conn.transport, conn.socket, session.selector) {
+    socket_session.Data(_data) ->
       loop(Session(..session, input_state: InputDiscarded))
-
-    http1.SocketPassive ->
-      case activate(session.session_connection) {
-        Ok(Nil) -> loop(session)
-        Error(reason) -> socket_failed(session, reason)
-      }
-
-    http1.Closed | http1.Exited(connection.ParentExited) ->
+    socket_session.Closed | socket_session.Shutdown ->
       finish_without_keep_alive(session, connection.Stopped)
-    http1.Exited(connection.LinkedProcessExitedNormally) -> loop(session)
-    http1.Failed(reason)
-    | http1.Exited(connection.LinkedProcessFailed(reason)) ->
+    socket_session.Failed(reason) ->
       finish_without_keep_alive(session, connection.StoppedAbnormal(reason))
-
-    http1.UserMessage(message) -> {
-      let handle = connection.Http1Sse(session.session_connection)
+    socket_session.User(message) -> {
+      let handle = connection.Http1Sse(conn)
 
       let next = {
         use <- rescue.run_message_handler("server-sent events handler")
@@ -80,7 +76,7 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
       case next {
         connection.Continue(user_state: state, selector:) -> {
           let selector =
-            option.map(selector, http1.socket_selector)
+            option.map(selector, socket_session.selector(conn.transport, _))
             |> option.unwrap(session.selector)
 
           loop(Session(..session, state:, selector:))
@@ -129,12 +125,19 @@ fn finish_session(
   keep_alive: http1_connection.KeepAlive,
 ) -> connection.Outcome {
   let session_connection = session.session_connection
-  let _sent =
-    encoder.end_stream(
-      session_connection.transport,
-      session_connection.socket,
-      session_connection.framing,
-    )
+  let transport = session_connection.transport
+  let socket = session_connection.socket
+  let reuse = case keep_alive {
+    http1_connection.KeepAlive ->
+      socket_session.restore_passive(transport, socket)
+    http1_connection.CloseAfterResponse -> http1_connection.CloseAfterResponse
+  }
+  let keep_alive = case
+    encoder.end_stream(transport, socket, session_connection.framing)
+  {
+    Ok(Nil) -> reuse
+    Error(_reason) -> http1_connection.CloseAfterResponse
+  }
 
   http1_connection.ResponseStreamFinished(keep_alive:)
   |> http1_connection.StreamSignal
@@ -155,13 +158,4 @@ pub fn send(
   sse.encode(event)
   |> encoder.frame_stream_chunk(session_connection.framing)
   |> socket.send(session_connection.transport, session_connection.socket, _)
-}
-
-fn activate(
-  session_connection: http1_connection.SseConnection,
-) -> Result(Nil, socket.SocketError) {
-  http1.activate_socket_batch(
-    session_connection.transport,
-    session_connection.socket,
-  )
 }

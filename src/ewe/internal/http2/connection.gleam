@@ -70,7 +70,8 @@ pub type RequestStream {
 }
 
 pub type StreamCommand {
-  ReadBody(stream_id: Int, reply_to: process.Subject(BodyEvent))
+  ReadBody(stream_id: Int, reader: BodyReader)
+  BodyReadTimedOut(stream_id: Int)
   WriteHeaders(
     stream_id: Int,
     ack: process.Subject(WriteAck),
@@ -90,7 +91,13 @@ pub type StreamLifecycleSignal {
   Draining
 }
 
+pub type BodyReader {
+  TimedReader(reply: reference.Reference, deadline_ms: Int)
+  WebsocketReader(events: process.Subject(BodyEvent))
+}
+
 pub type BodyEvent {
+  ReadFailed
   ChunkEvent(BitArray)
   LastChunkEvent(BitArray, trailers: List(#(String, String)))
   DoneEvent(trailers: List(#(String, String)))
@@ -234,20 +241,52 @@ fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
   }
 }
 
+@external(erlang, "erlang", "alias")
+fn new_reply_alias() -> reference.Reference
+
+@external(erlang, "erlang", "unalias")
+fn deactivate_reply_alias(reply: reference.Reference) -> Bool
+
+@external(erlang, "erlang", "send")
+fn send_to_alias(
+  reply: reference.Reference,
+  message: #(reference.Reference, BodyEvent),
+) -> #(reference.Reference, BodyEvent)
+
+@external(erlang, "ewe_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int
+
+pub fn send_body_event(reader: BodyReader, event: BodyEvent) -> Nil {
+  case reader {
+    TimedReader(reply, _deadline) -> {
+      let _sent = send_to_alias(reply, #(reply, event))
+      Nil
+    }
+    WebsocketReader(events) -> process.send(events, event)
+  }
+}
+
 fn request_body_chunk(
   stream: RequestStream,
 ) -> Result(BodyReadEvent, BodyError) {
-  let reply_ref = reference.new()
-  let reply_to =
-    process.unsafely_create_subject(
-      process.self(),
-      reference_to_subject_tag(reply_ref),
-    )
+  let reply = new_reply_alias()
+  let reader = TimedReader(reply, monotonic_ms() + stream.body_read_timeout_ms)
+  process.send(stream.commands, ReadBody(stream.stream_id, reader))
 
-  process.send(stream.commands, ReadBody(stream.stream_id, reply_to))
-
-  case receive_reply_within(reply_ref, stream.body_read_timeout_ms) {
-    Error(_interrupted) -> Error(InvalidBody)
+  let result = receive_reply_within(reply, stream.body_read_timeout_ms)
+  let _active = deactivate_reply_alias(reply)
+  case result {
+    Error(TimedOut) -> {
+      let replies =
+        process.unsafely_create_subject(
+          process.self(),
+          reference_to_subject_tag(reply),
+        )
+      let _late_reply: Result(BodyEvent, Nil) = process.receive(replies, 0)
+      process.send(stream.commands, BodyReadTimedOut(stream.stream_id))
+      Error(InvalidBody)
+    }
+    Error(_interrupted) | Ok(ReadFailed) -> Error(InvalidBody)
     Ok(DoneEvent(trailers)) -> Ok(Done(trailers))
     Ok(ChunkEvent(data)) ->
       Ok(Chunk(data, count_received_body_bytes(stream, data)))

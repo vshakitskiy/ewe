@@ -54,18 +54,26 @@ pub fn run(
     connection.Next(user_state, user_message),
   on_close: fn(user_state) -> Nil,
 ) -> connection.Outcome {
-  let #(state, messages) =
+  let initialized = {
+    use <- rescue.run
     on_init(transport.handle(context), process.new_selector())
-
-  Session(
-    transport:,
-    handler:,
-    on_close:,
-    context:,
-    selector: transport.selector(messages),
-    state:,
-  )
-  |> loop
+  }
+  case initialized {
+    Error(reason) -> {
+      websocks.close_context(context)
+      connection.StoppedAbnormal(reason)
+    }
+    Ok(#(state, messages)) ->
+      Session(
+        transport:,
+        handler:,
+        on_close:,
+        context:,
+        selector: transport.selector(messages),
+        state:,
+      )
+      |> loop
+  }
 }
 
 fn loop(

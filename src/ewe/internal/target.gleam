@@ -1,6 +1,7 @@
 import gleam/bit_array
 import gleam/http
 import gleam/option.{None, Some}
+import gleam/result
 
 const ascii_zero = 48
 
@@ -52,7 +53,17 @@ const ascii_tilde = 126
 
 const ascii_hyphen = 45
 
-pub fn split_host_port(
+pub fn split_authority_host(
+  value: BitArray,
+) -> Result(#(BitArray, option.Option(Int)), Nil) {
+  use parsed <- result.try(split_host_port(value))
+  case is_valid_uri_host(parsed.0) {
+    True -> Ok(parsed)
+    False -> Error(Nil)
+  }
+}
+
+fn split_host_port(
   value: BitArray,
 ) -> Result(#(BitArray, option.Option(Int)), Nil) {
   case value {
@@ -76,15 +87,6 @@ pub fn split_host_port(
           }
         }
       }
-  }
-}
-
-pub fn split_nonempty_authority(
-  authority: BitArray,
-) -> Result(#(BitArray, option.Option(Int)), Nil) {
-  case has_userinfo(authority), split_host_port(authority) {
-    False, Ok(#(host, port)) if host != <<>> -> Ok(#(host, port))
-    _userinfo, _split -> Error(Nil)
   }
 }
 
@@ -140,6 +142,20 @@ fn parse_decimal_digits(bits: BitArray, acc: Int) -> Result(Int, Nil) {
   }
 }
 
+const ascii_space = 32
+
+const ascii_delete = 127
+
+pub fn valid_request_target(target: BitArray) -> Bool {
+  case target {
+    <<"#", _fragment:bits>> -> False
+    <<byte, rest:bits>> if byte > ascii_space && byte != ascii_delete ->
+      valid_request_target(rest)
+    <<>> -> True
+    _invalid -> False
+  }
+}
+
 pub fn has_request_path_form(method: http.Method, path: String) -> Bool {
   case path, method {
     "*", http.Options -> True
@@ -151,14 +167,11 @@ pub fn has_request_path_form(method: http.Method, path: String) -> Bool {
 @external(erlang, "ewe_ffi", "find_colon")
 fn find_colon(bits: BitArray) -> Result(Int, Nil)
 
-@external(erlang, "ewe_ffi", "has_userinfo")
-fn has_userinfo(authority: BitArray) -> Bool
-
 @external(erlang, "ewe_ffi", "find_close_bracket")
 fn find_close_bracket(bits: BitArray) -> Result(Int, Nil)
 
 /// Checks the host component after any port has been split off.
-pub fn is_valid_uri_host(host: BitArray) -> Bool {
+fn is_valid_uri_host(host: BitArray) -> Bool {
   case host {
     <<"[", rest:bits>> -> {
       let size = bit_array.byte_size(rest) - 1
