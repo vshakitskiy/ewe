@@ -92,7 +92,12 @@ fn stream_transport(
       write(conn, frame) |> result.map_error(http2.interrupted_to_string)
     },
     finish: fn(frame) {
-      worker.write_within(conn.writer, frame, True, final_write_timeout_ms)
+      worker.write_within(
+        conn.writer,
+        frame,
+        http2.EndStream,
+        final_write_timeout_ms,
+      )
       |> result.map_error(http2.interrupted_to_string)
     },
   )
@@ -173,5 +178,5 @@ fn write(
   conn: http2.WebsocketStream,
   frame: BitArray,
 ) -> Result(Nil, http2.Interrupted) {
-  worker.write(conn.writer, frame, False)
+  worker.write(conn.writer, frame, http2.MoreData)
 }

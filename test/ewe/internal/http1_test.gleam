@@ -181,6 +181,76 @@ pub fn pipelined_requests_remain_aligned_after_reading_or_streaming_a_body_test(
   )
 }
 
+pub fn chunked_trailers_preserve_the_next_response_test() -> Nil {
+  let port =
+    serve(fn(req) {
+      case req.path {
+        "/trailers" -> {
+          let response =
+            response.new(200) |> response.set_header("trailer", "x-result")
+          use writer <- ewe.stream_response(response)
+          use writer <- result.try(ewe.send_chunk(writer, <<"ok">>))
+          ewe.finish_with_trailers(writer, [
+            #("X-Result", "one"),
+            #("Content-Length", "3"),
+            #("Transfer-Encoding", "chunked"),
+            #("x-result", "two"),
+          ])
+        }
+        _path -> body_handler(req)
+      }
+    })
+  let assert Ok(client) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(client, <<
+      "GET /trailers HTTP/1.1\r\nHost: a\r\nTE: trailers\r\nConnection: TE\r\n\r\n",
+      next:utf8,
+    >>)
+  let wire = receive_to_eof(client, <<>>)
+  assert string.contains(wire, "trailer: x-result\r\n")
+  assert string.contains(
+    wire,
+    "\r\n\r\n2\r\nok\r\n0\r\nX-Result: one\r\nx-result: two\r\n\r\nHTTP/1.1 200",
+  )
+  assert string.ends_with(wire, "\r\n\r\n/next")
+}
+
+pub fn unsafe_trailers_close_the_connection_test() -> Nil {
+  let finished = process.new_subject()
+  list.each(
+    [#("x-bad\r", "a"), #("x-test", "a\nx: b"), #("x-test", "a\u{0000}b")],
+    fn(field) {
+      let port =
+        serve(fn(_req) {
+          use writer <- ewe.stream_response(response.new(200))
+          let sent =
+            ewe.finish_with_trailers(writer, [#("x-first", "value"), field])
+          process.send(finished, sent)
+          sent
+        })
+      let assert Ok(client) = socket.connect(port)
+      let assert Ok(Nil) = socket.send(client, <<next:utf8>>)
+      let wire = receive_to_eof(client, <<>>)
+      assert process.receive(finished, 1000) == Ok(Error(ewe.ConnectionClosed))
+      assert string.ends_with(wire, "\r\n\r\n")
+      assert !string.contains(wire, "x-first")
+      assert !string.contains(wire, "\r\n0\r\n")
+    },
+  )
+}
+
+pub fn http10_finishes_without_sending_trailers_test() -> Nil {
+  let port =
+    serve(fn(_req) {
+      use writer <- ewe.stream_response(response.new(200))
+      use writer <- result.try(ewe.send_chunk(writer, <<"done">>))
+      ewe.finish_with_trailers(writer, [#("x-result", "ok")])
+    })
+  let assert Ok(client) = socket.connect(port)
+  let assert Ok(Nil) = socket.send(client, <<"GET / HTTP/1.0\r\n\r\n">>)
+  assert string.ends_with(receive_to_eof(client, <<>>), "\r\n\r\ndone")
+}
+
 pub fn connection_close_skips_buffered_request_test() -> Nil {
   let dispatched = process.new_subject()
   let port =

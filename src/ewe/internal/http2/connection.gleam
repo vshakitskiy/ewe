@@ -72,7 +72,14 @@ pub type RequestStream {
   )
 }
 
+pub type ResponseEnd {
+  MoreData
+  EndStream
+  Trailers(fields: List(#(String, String)))
+}
+
 pub type StreamCommand {
+  AbortResponse(stream_id: Int)
   ReadBody(stream_id: Int, reader: BodyReader)
   BodyReadTimedOut(stream_id: Int)
   WriteHeaders(
@@ -85,7 +92,7 @@ pub type StreamCommand {
   WriteData(
     stream_id: Int,
     data: BitArray,
-    end_stream: Bool,
+    response_end: ResponseEnd,
     ack: process.Subject(WriteAck),
   )
 }

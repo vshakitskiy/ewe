@@ -1,4 +1,5 @@
 import gleam/list
+import gleam/result
 
 pub fn has_token(value: BitArray, token: BitArray) -> Bool {
   value == token
@@ -48,4 +49,36 @@ fn next_expectation(value: BitArray, quoted: Bool) -> Bool {
     <<_byte, rest:bits>> -> next_expectation(rest, quoted)
     _end -> False
   }
+}
+
+pub fn response_trailers(
+  trailers: List(#(String, String)),
+) -> Result(List(#(String, String)), Nil) {
+  use fields <- result.map(
+    list.try_fold(trailers, [], fn(fields, trailer) {
+      let #(name, value) = trailer
+      case
+        find_forbidden_response_byte(name),
+        find_forbidden_response_byte(value)
+      {
+        Error(Nil), Error(Nil) ->
+          case lowercase_ascii(<<name:utf8>>) {
+            <<":", _pseudo:bits>>
+            | <<"connection">>
+            | <<"keep-alive">>
+            | <<"proxy-connection">>
+            | <<"upgrade">>
+            | <<"content-length">>
+            | <<"transfer-encoding">>
+            | <<"trailer">>
+            | <<"te">>
+            | <<"host">>
+            | <<"date">> -> Ok(fields)
+            _name -> Ok([trailer, ..fields])
+          }
+        _name, _value -> Error(Nil)
+      }
+    }),
+  )
+  list.reverse(fields)
 }

@@ -125,6 +125,12 @@ pub fn response_fields(
   ]
 }
 
+pub fn trailer_fields(
+  trailers: List(#(String, String)),
+) -> List(alpacki.HeaderField) {
+  list.map(trailers, fn(trailer) { response_field(trailer.0, trailer.1) })
+}
+
 fn response_field(name: String, value: String) -> alpacki.HeaderField {
   let indexing = case name {
     ":status"

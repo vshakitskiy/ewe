@@ -770,6 +770,133 @@ pub fn empty_end_stream_passes_connection_blocked_responses_test() -> Nil {
   |> client.close
 }
 
+fn receive_response_fields(
+  client: client.Client,
+  end_stream: Bool,
+) -> #(List(#(String, String)), client.Client) {
+  let #(received, client) = client.receive(client)
+  let assert frame.Headers(
+    stream_id: 1,
+    end_stream: ended,
+    end_headers:,
+    fragment:,
+    ..,
+  ) = received
+  assert ended == end_stream
+  client.decode_block(client, [fragment], end_headers)
+}
+
+pub fn trailers_follow_flow_controlled_data_test() -> Nil {
+  let finished = process.new_subject()
+  let handler = fn(_req) {
+    let response =
+      response.new(200)
+      |> response.set_header("content-type", "application/grpc")
+    use writer <- ewe.stream_response(response)
+    use writer <- result.try(ewe.send_chunk(writer, <<"abcd">>))
+    let sent =
+      ewe.finish_with_trailers(writer, [
+        #("grpc-status", "0"),
+        #("x-meta", "one"),
+        #("x-meta", "two"),
+      ])
+    process.send(finished, sent)
+    sent
+  }
+  let client =
+    client.serve(handler)
+    |> client.handshake([frame.InitialWindowSize(0)])
+    |> client.get(1, "/")
+  let #(initial, client) = receive_response_fields(client, False)
+  assert list.contains(initial, #(":status", "200"))
+  assert process.receive(finished, 1000) == Ok(Ok(Nil))
+  let client = await_processed_frames(client)
+  let #(first, client) =
+    client.send(client, frame.WindowUpdate(1, 2)) |> client.receive
+  assert first == frame.Data(1, False, <<"ab">>, 2)
+  let #(last, client) =
+    client.send(client, frame.WindowUpdate(1, 2)) |> client.receive
+  assert last == frame.Data(1, False, <<"cd">>, 2)
+  let #(fields, client) = receive_response_fields(client, True)
+  assert fields
+    == [#("grpc-status", "0"), #("x-meta", "one"), #("x-meta", "two")]
+  client.close(client)
+}
+
+pub fn trailers_without_data_need_no_window_credit_test() -> Nil {
+  let handler = fn(_req) {
+    use writer <- ewe.stream_response(response.new(200))
+    ewe.finish_with_trailers(writer, [
+      #(":status", "400"),
+      #("content-length", "42"),
+      #("connection", "close"),
+      #("grpc-status", "13"),
+      #("grpc-message", "Internal%20error"),
+    ])
+  }
+  let client =
+    client.serve(handler)
+    |> client.handshake([frame.InitialWindowSize(0)])
+    |> client.get(1, "/")
+  let #(_initial, client) = receive_response_fields(client, False)
+  let #(fields, client) = receive_response_fields(client, True)
+  assert fields
+    == [#("grpc-status", "13"), #("grpc-message", "Internal%20error")]
+  client.close(client)
+}
+
+pub fn unsafe_trailers_reset_only_the_affected_stream_test() -> Nil {
+  let finished = process.new_subject()
+  let handler = fn(req: request.Request(ewe.Connection)) {
+    case req.path {
+      "/unsafe" -> {
+        use writer <- ewe.stream_response(response.new(200))
+        let sent =
+          ewe.finish_with_trailers(writer, [
+            #("x-first", "ok"),
+            #("x-test", "a\r\nb"),
+          ])
+        process.send(finished, sent)
+        sent
+      }
+      _path -> app(req)
+    }
+  }
+  let client =
+    client.serve(handler) |> client.handshake([]) |> client.get(1, "/unsafe")
+  let #(_initial, client) = receive_response_fields(client, False)
+  let client = expect_reset(client, 1, frame.InternalError)
+  assert process.receive(finished, 1000) == Ok(Error(ewe.StreamReset))
+  let #(received, client) =
+    client.get(client, 3, "/hello") |> client.response(3)
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
+}
+
+pub fn large_trailers_span_a_single_header_block_test() -> Nil {
+  let trailers = [#("x-large", string.repeat("~", 20_000))]
+  let handler = fn(_request) {
+    use writer <- ewe.stream_response(response.new(200))
+    ewe.finish_with_trailers(writer, trailers)
+  }
+  let client =
+    client.serve(handler) |> client.handshake([]) |> client.get(1, "/")
+  let #(_initial, client) = receive_response_fields(client, False)
+  let assert #(
+    frame.Headers(
+      stream_id: 1,
+      end_stream: True,
+      end_headers: False,
+      fragment:,
+      ..,
+    ),
+    client,
+  ) = client.receive(client)
+  let #(fields, client) = client.decode_block(client, [fragment], False)
+  assert fields == trailers
+  client.close(client)
+}
+
 pub fn empty_finish_follows_queued_payload_on_the_same_stream_test() -> Nil {
   let finished = process.new_subject()
   let handler = fn(_req) {
@@ -805,7 +932,7 @@ pub fn timed_final_write_drains_after_worker_exit_test() -> Nil {
     use writer <- ewe.stream_response(response.new(200))
     let assert connection.Http2Writer(output) = writer
     let assert Ok(owner) = connection.parent_pid()
-    let sent = worker.write_within(output, filler(8), True, 20)
+    let sent = worker.write_within(output, filler(8), stream.EndStream, 20)
     process.send(finished, #(owner, sent))
     Ok(Nil)
   }

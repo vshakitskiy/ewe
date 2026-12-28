@@ -1,4 +1,5 @@
 import ewe/internal/connection
+import ewe/internal/field
 import ewe/internal/http2/connection as http2
 import ewe/internal/http2/encoder
 import ewe/internal/rescue
@@ -163,19 +164,19 @@ fn with_stream_writer(
 pub fn write(
   writer: http2.ResponseWriter,
   data: BitArray,
-  end_stream: Bool,
+  response_end: http2.ResponseEnd,
 ) -> Result(Nil, http2.Interrupted) {
-  queue_write(writer, data, end_stream)
+  queue_write(writer, data, response_end)
   write_result_from_ack(http2.receive_reply(writer.ack_ref))
 }
 
 pub fn write_within(
   writer: http2.ResponseWriter,
   data: BitArray,
-  end_stream: Bool,
+  response_end: http2.ResponseEnd,
   timeout_ms: Int,
 ) -> Result(Nil, http2.Interrupted) {
-  queue_write(writer, data, end_stream)
+  queue_write(writer, data, response_end)
   write_result_from_ack(http2.receive_reply_within(writer.ack_ref, timeout_ms))
 }
 
@@ -192,14 +193,14 @@ fn write_result_from_ack(
 fn queue_write(
   writer: http2.ResponseWriter,
   data: BitArray,
-  end_stream: Bool,
+  response_end: http2.ResponseEnd,
 ) -> Nil {
   process.send(
     writer.commands,
     http2.WriteData(
       stream_id: writer.stream_id,
       data:,
-      end_stream:,
+      response_end:,
       ack: writer.ack,
     ),
   )
@@ -211,7 +212,7 @@ pub fn send_chunk(
 ) -> Result(http2.ResponseWriter, http2.Interrupted) {
   case chunk {
     <<>> -> Ok(writer)
-    _chunk -> write(writer, chunk, False) |> result.replace(writer)
+    _chunk -> write(writer, chunk, http2.MoreData) |> result.replace(writer)
   }
 }
 
@@ -219,13 +220,27 @@ pub fn finish_chunk(
   writer: http2.ResponseWriter,
   chunk: BitArray,
 ) -> Result(Nil, http2.Interrupted) {
-  write(writer, chunk, True)
+  write(writer, chunk, http2.EndStream)
+}
+
+pub fn finish_with_trailers(
+  writer: http2.ResponseWriter,
+  fields: List(#(String, String)),
+) -> Result(Nil, http2.Interrupted) {
+  case field.response_trailers(fields) {
+    Ok([]) -> finish_response(writer)
+    Ok(trailers) -> write(writer, <<>>, http2.Trailers(trailers))
+    Error(Nil) -> {
+      process.send(writer.commands, http2.AbortResponse(writer.stream_id))
+      Error(http2.EweStreamReset)
+    }
+  }
 }
 
 pub fn finish_response(
   writer: http2.ResponseWriter,
 ) -> Result(Nil, http2.Interrupted) {
-  write(writer, <<>>, True)
+  write(writer, <<>>, http2.EndStream)
 }
 
 @external(erlang, "ewe_ffi", "exit_self")

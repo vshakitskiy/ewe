@@ -1395,7 +1395,23 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
         Ok(_stream) | Error(Nil) -> refuse_write(state, ack)
       }
 
-    http2.WriteData(stream_id:, data:, end_stream:, ack:) ->
+    http2.AbortResponse(stream_id) ->
+      case dict.get(state.streams, stream_id) {
+        Ok(Stream(outbound: SendingData(outbox), ..) as stream) ->
+          case outbox.is_input_ended(outbox) {
+            True -> state
+            False ->
+              abort_stream(
+                state,
+                stream_id,
+                Stream(..stream, worker: None),
+                frame.InternalError,
+              )
+          }
+        Ok(_stream) | Error(Nil) -> state
+      }
+
+    http2.WriteData(stream_id:, data:, response_end:, ack:) ->
       case dict.get(state.streams, stream_id) {
         Ok(Stream(outbound: SendingData(outbox), ..) as stream) ->
           case outbox.is_input_ended(outbox) {
@@ -1406,7 +1422,7 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
                 stream,
                 outbox,
                 data,
-                end_stream,
+                response_end,
                 ack,
               )
 
@@ -1682,14 +1698,12 @@ fn queue_data(
   stream: Stream,
   outbox: outbox.Outbox,
   data: BitArray,
-  end_stream: Bool,
+  response_end: http2.ResponseEnd,
   ack: process.Subject(http2.WriteAck),
 ) -> State {
-  let outbox = outbox.push(outbox, outbox.bytes(data))
-  let outbox = case end_stream {
-    True -> outbox.end_input(outbox)
-    False -> outbox
-  }
+  let outbox =
+    outbox.push(outbox, outbox.bytes(data))
+    |> outbox.with_response_end(response_end)
 
   let stream =
     Stream(
@@ -1699,12 +1713,24 @@ fn queue_data(
     )
     |> acknowledge_write_if_ready(state.options)
 
-  case
-    end_stream && stream.send_window >= 0 && outbox.queued_bytes(outbox) == 0
-  {
-    True -> queue_empty_end_stream(state, stream_id, stream)
-    False -> queue_data_frame_or_schedule(state, stream_id, stream)
+  case response_end, outbox.queued_bytes(outbox) {
+    http2.Trailers(fields), 0 ->
+      queue_trailers(state, stream_id, stream, fields)
+    http2.EndStream, 0 if stream.send_window >= 0 ->
+      queue_empty_end_stream(state, stream_id, stream)
+    _end, _size -> queue_data_frame_or_schedule(state, stream_id, stream)
   }
+}
+
+fn queue_trailers(
+  state: State,
+  stream_id: Int,
+  stream: Stream,
+  fields: List(#(String, String)),
+) -> State {
+  state
+  |> queue_field_block(stream_id, encoder.trailer_fields(fields), True)
+  |> mark_response_end_queued(stream_id, stream)
 }
 
 fn acknowledge_write_if_ready(
@@ -1917,11 +1943,12 @@ fn queue_data_frame(
           )
         }
 
-        Ok(#(piece, last, outbox)) -> {
+        Ok(#(piece, response_end, outbox)) -> {
           let size = outbox.piece_size(piece)
+          let end_stream = response_end == http2.EndStream
           let state =
             State(..state, send_window: state.send_window - size)
-            |> queue_wire_bytes(frame.data_header(stream_id, last, size))
+            |> queue_wire_bytes(frame.data_header(stream_id, end_stream, size))
             |> queue_payload(piece)
           let stream =
             Stream(
@@ -1931,9 +1958,13 @@ fn queue_data_frame(
             )
             |> acknowledge_write_if_ready(state.options)
 
-          let state = case last {
-            True -> mark_response_end_queued(state, stream_id, stream)
-            False -> schedule_stream_if_sendable(state, stream_id, stream)
+          let state = case response_end {
+            http2.Trailers(fields) ->
+              queue_trailers(state, stream_id, stream, fields)
+            http2.EndStream ->
+              mark_response_end_queued(state, stream_id, stream)
+            http2.MoreData ->
+              schedule_stream_if_sendable(state, stream_id, stream)
           }
 
           Processed(state, size)

@@ -17,6 +17,8 @@
 - Require `:authority` for extended `CONNECT` and reject conflicting `Host`
   values on HTTP/2 `CONNECT` requests.
 - Accept `TE: trailers` case-insensitively over HTTP/2.
+- Expose websocket frame limits in options.
+- Allow sending response trailers.
 
 ## v9.0.0 - 30.09.2026
 

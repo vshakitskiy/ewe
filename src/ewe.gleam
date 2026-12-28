@@ -56,7 +56,8 @@
 ////       "stream_response",
 ////       "send_chunk",
 ////       "finish_chunk",
-////       "finish_response"
+////       "finish_response",
+////       "finish_with_trailers"
 ////     ]
 ////   },
 ////   {
@@ -1385,7 +1386,7 @@ fn request_body_done_event(
 pub type SendError {
   /// The client is gone or the response has already ended.
   ConnectionClosed
-  /// The client cancelled this HTTP/2 stream while the rest of the connection
+  /// This HTTP/2 stream was reset while the rest of the connection
   /// carries on.
   StreamReset
   /// Over HTTP/1, the client stopped reading for so long that the write timed
@@ -1435,7 +1436,7 @@ pub type SocketReason {
 pub fn send_error_to_string(error: SendError) -> String {
   case error {
     ConnectionClosed -> "the client is gone"
-    StreamReset -> "the client cancelled the stream"
+    StreamReset -> "the stream was reset"
     SendTimedOut -> "the client stopped reading and the write gave up"
     SocketError(reason:) ->
       "the socket refused the write, " <> socket_reason_to_string(reason)
@@ -1516,8 +1517,8 @@ pub type ResponseWriter =
 
 /// Set the body of a response to be a streamed body.
 ///
-/// The handler is given a writer and must finish the body with `finish_chunk`
-/// or `finish_response`. A handler that returns without calling either leaves
+/// Finish the body with `finish_chunk`, `finish_response` or
+/// `finish_with_trailers`. Returning without finishing leaves
 /// the body cut short: HTTP/1.1 closes the connection without the final chunk
 /// and HTTP/2 resets the stream, so the client does not mistake the partial
 /// body for a complete one.
@@ -1588,6 +1589,37 @@ pub fn finish_response(writer: ResponseWriter) -> Result(Nil, SendError) {
       encoder.finish_response(writer) |> result.map_error(to_send_error)
     connection.Http2Writer(writer) ->
       http2_worker.finish_response(writer) |> result.map_error(from_interrupted)
+  }
+}
+
+/// Finish a streamed response with trailer fields after the last body bytes.
+///
+/// Supply lowercase field names. Ewe also skips reserved fields and omits
+/// trailers on HTTP/1.0.
+///
+/// ```gleam
+/// let response = response.new(200)
+///   |> response.set_header("content-type", "application/grpc")
+/// use writer <- ewe.stream_response(response)
+/// use writer <- result.try(ewe.send_chunk(writer, encoded_message))
+/// ewe.finish_with_trailers(writer, [#("grpc-status", "0")])
+/// ```
+pub fn finish_with_trailers(
+  writer: ResponseWriter,
+  trailers: List(#(String, String)),
+) -> Result(Nil, SendError) {
+  case writer, trailers {
+    _writer, [] -> finish_response(writer)
+    connection.Http1Writer(output), _fields ->
+      case output.framing {
+        http1_connection.CloseDelimitedStream -> finish_response(writer)
+        http1_connection.ChunkedStream ->
+          encoder.finish_with_trailers(output, trailers)
+          |> result.map_error(to_send_error)
+      }
+    connection.Http2Writer(output), _fields ->
+      http2_worker.finish_with_trailers(output, trailers)
+      |> result.map_error(from_interrupted)
   }
 }
 

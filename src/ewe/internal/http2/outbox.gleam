@@ -1,4 +1,5 @@
 import ewe/internal/connection
+import ewe/internal/http2/connection as http2
 import ewe/internal/queue
 import gleam/bit_array
 import gleam/bytes_tree
@@ -6,7 +7,11 @@ import gleam/int
 import gleam/result
 
 pub opaque type Outbox {
-  Outbox(items: queue.Queue(Piece), queued_bytes: Int, input_ended: Bool)
+  Outbox(
+    items: queue.Queue(Piece),
+    queued_bytes: Int,
+    response_end: http2.ResponseEnd,
+  )
 }
 
 pub type Piece {
@@ -17,7 +22,7 @@ pub type Piece {
 const file_read_chunk_bytes = 65_536
 
 pub fn new() -> Outbox {
-  Outbox(items: queue.new(), queued_bytes: 0, input_ended: False)
+  Outbox(items: queue.new(), queued_bytes: 0, response_end: http2.MoreData)
 }
 
 pub fn push(outbox: Outbox, piece: Piece) -> Outbox {
@@ -34,7 +39,17 @@ pub fn push(outbox: Outbox, piece: Piece) -> Outbox {
 }
 
 pub fn end_input(outbox: Outbox) -> Outbox {
-  Outbox(..outbox, input_ended: True)
+  with_response_end(outbox, http2.EndStream)
+}
+
+pub fn with_response_end(
+  outbox: Outbox,
+  response_end: http2.ResponseEnd,
+) -> Outbox {
+  case response_end {
+    http2.MoreData -> outbox
+    http2.EndStream | http2.Trailers(_fields) -> Outbox(..outbox, response_end:)
+  }
 }
 
 pub fn queued_bytes(outbox: Outbox) -> Int {
@@ -42,16 +57,16 @@ pub fn queued_bytes(outbox: Outbox) -> Int {
 }
 
 pub fn is_input_ended(outbox: Outbox) -> Bool {
-  outbox.input_ended
+  outbox.response_end != http2.MoreData
 }
 
 pub fn take(
   outbox: Outbox,
   limit: Int,
   read: fn(connection.FileDescriptor, Int, Int) -> Result(BitArray, error),
-) -> Result(#(Piece, Bool, Outbox), error) {
+) -> Result(#(Piece, http2.ResponseEnd, Outbox), error) {
   case queue.pop(outbox.items) {
-    Error(Nil) -> Ok(#(Bytes(bytes_tree.new(), 0), outbox.input_ended, outbox))
+    Error(Nil) -> Ok(#(Bytes(bytes_tree.new(), 0), outbox.response_end, outbox))
 
     Ok(#(File(descriptor:, offset:, length:), items))
       if limit >= file_read_chunk_bytes
@@ -97,11 +112,14 @@ fn account_for_taken_piece(
   outbox: Outbox,
   taken: Piece,
   items: queue.Queue(Piece),
-) -> #(Piece, Bool, Outbox) {
+) -> #(Piece, http2.ResponseEnd, Outbox) {
   let queued_bytes = outbox.queued_bytes - piece_size(taken)
   #(
     taken,
-    outbox.input_ended && queued_bytes == 0,
+    case queued_bytes {
+      0 -> outbox.response_end
+      _remaining -> http2.MoreData
+    },
     Outbox(..outbox, items:, queued_bytes:),
   )
 }

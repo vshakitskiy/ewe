@@ -334,6 +334,30 @@ pub fn finish_chunk(
   write(writer, bytes) |> signal_stream_finished(writer, _)
 }
 
+pub fn finish_with_trailers(
+  writer: ResponseWriter,
+  trailers: List(#(String, String)),
+) -> Result(Nil, socket.SocketError) {
+  use trailers <- result.try(case field.response_trailers(trailers) {
+    Ok(fields) -> Ok(fields)
+    Error(Nil) -> {
+      let _closed = socket.close(writer.transport, writer.socket)
+      Error(socket.Closed)
+    }
+  })
+  let bytes =
+    list.fold(
+      trailers,
+      bytes_tree.from_bit_array(<<"0\r\n">>),
+      fn(bytes, trailer) {
+        let #(name, value) = trailer
+        bytes_tree.append(bytes, <<name:utf8, ": ", value:utf8, "\r\n">>)
+      },
+    )
+    |> bytes_tree.append(<<"\r\n">>)
+  write(writer, bytes) |> signal_stream_finished(writer, _)
+}
+
 pub fn finish_response(
   writer: ResponseWriter,
 ) -> Result(Nil, socket.SocketError) {
