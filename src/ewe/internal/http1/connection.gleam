@@ -63,7 +63,7 @@ pub type Upgrade {
 
 pub type RequestSignal {
   BodySignal(BodySignal)
-  StreamSignal(StreamSignal)
+  ResponseStreamFinished(keep_alive: KeepAlive)
 }
 
 pub type BodySignal {
@@ -74,10 +74,6 @@ pub type BodySignal {
     bytes_read: Int,
     chunk_bytes_remaining: Int,
   )
-}
-
-pub type StreamSignal {
-  ResponseStreamFinished(keep_alive: KeepAlive)
 }
 
 pub type ResponseWriter {

@@ -7,15 +7,15 @@ import gleam/list
 import gleam/result
 import gleam/string
 
-pub type ContentLength {
-  Length(Int)
-  Unknown
-  Omitted
+pub type ContentLengthPolicy {
+  SetLength(Int)
+  PreserveLength
+  OmitLength
 }
 
 pub type ResponsePlan {
   InvalidStatus
-  HeadersOnly(ContentLength)
+  HeadersOnly(ContentLengthPolicy)
   HeadResponse
   SendBody
 }
@@ -23,24 +23,24 @@ pub type ResponsePlan {
 pub fn response_plan(status: Int, is_head: Bool) -> ResponsePlan {
   case status {
     _status if status < 200 || status > 599 -> InvalidStatus
-    204 -> HeadersOnly(Omitted)
-    205 -> HeadersOnly(Length(0))
-    304 -> HeadersOnly(Unknown)
+    204 -> HeadersOnly(OmitLength)
+    205 -> HeadersOnly(SetLength(0))
+    304 -> HeadersOnly(PreserveLength)
     _status if is_head -> HeadResponse
     _status -> SendBody
   }
 }
 
-pub fn head_length(body: connection.Body) -> ContentLength {
+pub fn head_length(body: connection.Body) -> ContentLengthPolicy {
   case body {
-    connection.Bytes(tree) -> Length(bytes_tree.byte_size(tree))
-    connection.Text(text) -> Length(string.byte_size(text))
-    connection.Empty -> Length(0)
+    connection.Bytes(tree) -> SetLength(bytes_tree.byte_size(tree))
+    connection.Text(text) -> SetLength(string.byte_size(text))
+    connection.Empty -> SetLength(0)
     connection.File(connection.OpenFile(length:, ..))
-    | connection.File(connection.PendingFile(length:, ..)) -> Length(length)
+    | connection.File(connection.PendingFile(length:, ..)) -> SetLength(length)
     connection.Streaming(_streaming)
     | connection.Sse(_sse)
-    | connection.Websocket(_websocket) -> Unknown
+    | connection.Websocket(_websocket) -> PreserveLength
   }
 }
 
@@ -70,12 +70,12 @@ pub type UnsafeHeader {
 pub fn response_fields(
   status: Int,
   headers: List(#(String, String)),
-  content_length: ContentLength,
+  content_length: ContentLengthPolicy,
   is_connect: Bool,
   date: BitArray,
 ) -> Result(List(alpacki.HeaderField), UnsafeHeader) {
   let content_length = case is_connect && status >= 200 && status < 300 {
-    True -> Omitted
+    True -> OmitLength
     False -> content_length
   }
   use fields <- result.map(
@@ -89,8 +89,8 @@ pub fn response_fields(
         | "upgrade", _length
         | "te", _length
         | "date", _length
-        | "content-length", Length(_length)
-        | "content-length", Omitted
+        | "content-length", SetLength(_length)
+        | "content-length", OmitLength
         -> Ok(fields)
 
         name, _length -> {
@@ -110,12 +110,12 @@ pub fn response_fields(
   let fields = list.reverse(fields)
 
   let fields = case content_length {
-    Length(length) -> [
+    SetLength(length) -> [
       response_field("content-length", int.to_string(length)),
       ..fields
     ]
 
-    Unknown | Omitted -> fields
+    PreserveLength | OmitLength -> fields
   }
 
   [

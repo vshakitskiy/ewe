@@ -4,9 +4,7 @@ import ewe/internal/field
 import ewe/internal/file
 import ewe/internal/http2/children
 import ewe/internal/http2/connection as http2
-import ewe/internal/http2/encoder.{
-  type ContentLength, Length, Omitted, Unknown, UnsafeHeader,
-}
+import ewe/internal/http2/encoder
 import ewe/internal/http2/frame
 import ewe/internal/http2/outbox
 import ewe/internal/http2/parser
@@ -103,13 +101,18 @@ type ShutdownState {
   Draining(goaway_last_stream_id: Int)
 }
 
+type RequestKind {
+  OrdinaryRequest
+  HeadRequest
+  ConnectRequest
+}
+
 type Stream {
   Stream(
-    is_head_request: Bool,
+    request_kind: RequestKind,
     expect_continue: Bool,
     outbound: OutboundState,
     inbound: InboundState,
-    is_connect_request: Bool,
     worker: option.Option(process.Pid),
     send_window: Int,
     recv_window: Int,
@@ -179,7 +182,7 @@ pub fn start(
     socket.Ssl -> http.Https
   }
 
-  let now = monotonic_ms()
+  let now = connection.monotonic_ms()
   let state =
     State(
       phase: AwaitingSettings,
@@ -284,7 +287,7 @@ pub fn handle_message(
       Ok(state)
     }
     tup.User(connection.Http2IdleTimeout) -> idle_timeout(state)
-    tup.User(connection.IdleTimeout) -> Ok(state)
+    tup.User(connection.IdleTimeout(_deadline)) -> Ok(state)
     tup.User(connection.Http2DrainTimeout) -> Error(StopWithoutGoaway(state))
   }
 
@@ -338,7 +341,9 @@ fn receive_bytes(
   bytes: BitArray,
 ) -> Result(State, ConnectionStop) {
   let buffer = connection.append_buffer(state.buffer, bytes)
-  process_frames(State(..state, buffer:, last_activity: monotonic_ms()))
+  process_frames(
+    State(..state, buffer:, last_activity: connection.monotonic_ms()),
+  )
 }
 
 fn process_frames(state: State) -> Result(State, ConnectionStop) {
@@ -557,12 +562,10 @@ fn receive_stream_data(
               False -> Receiving
             },
             recv_window: stream.recv_window - flow_control_bytes,
-            unread: bytes_tree.append(stream.unread, data),
-            unread_body_bytes: stream.unread_body_bytes
-              + bit_array.byte_size(data),
             received_body_bytes:,
           )
-          |> reply_to_body_reader(state, stream_id, _)
+          |> buffer_body_data(data)
+          |> process_request_body(state, stream_id, _)
           |> Ok
       }
     }
@@ -580,26 +583,47 @@ fn content_length_mismatch(
   }
 }
 
-fn reply_to_body_reader(state: State, stream_id: Int, stream: Stream) -> State {
-  let stream = case stream.reader {
+fn buffer_body_data(stream: Stream, data: BitArray) -> Stream {
+  case stream.reader {
+    ReadTimedOut -> stream
+    NoReader | Waiting(_reader) ->
+      Stream(
+        ..stream,
+        unread: bytes_tree.append(stream.unread, data),
+        unread_body_bytes: stream.unread_body_bytes + bit_array.byte_size(data),
+      )
+  }
+}
+
+fn process_request_body(state: State, stream_id: Int, stream: Stream) -> State {
+  let stream = handle_pending_read(stream)
+  let #(state, stream) = queue_continue_if_needed(state, stream_id, stream)
+  let #(state, stream) = refill_stream_window(state, stream_id, stream)
+  update_or_remove_stream(state, stream_id, stream)
+}
+
+fn handle_pending_read(stream: Stream) -> Stream {
+  case stream.reader {
     NoReader -> stream
-    ReadTimedOut -> discard_request_body(stream)
+    ReadTimedOut -> stream
     Waiting(http2.TimedReader(_reply, deadline) as reader) ->
-      case monotonic_ms() >= deadline {
+      case connection.monotonic_ms() >= deadline {
         True -> {
           http2.send_body_event(reader, http2.ReadFailed)
-          discard_request_body(stream)
+          mark_body_read_timed_out(stream)
         }
         False -> deliver_body_event(stream, reader)
       }
     Waiting(reader) -> deliver_body_event(stream, reader)
   }
+}
 
-  let #(state, stream) = case
-    stream.expect_continue,
-    stream.reader,
-    stream.outbound
-  {
+fn queue_continue_if_needed(
+  state: State,
+  stream_id: Int,
+  stream: Stream,
+) -> #(State, Stream) {
+  case stream.expect_continue, stream.reader, stream.outbound {
     True, Waiting(_reader), AwaitingResponse
       if stream.received_body_bytes == 0
     -> {
@@ -609,11 +633,9 @@ fn reply_to_body_reader(state: State, stream_id: Int, stream: Stream) -> State {
     }
     _expect, _reader, _outbound -> #(state, stream)
   }
-  let #(state, stream) = refill_stream_window(state, stream_id, stream)
-  update_or_remove_stream(state, stream_id, stream)
 }
 
-fn discard_request_body(stream: Stream) -> Stream {
+fn mark_body_read_timed_out(stream: Stream) -> Stream {
   Stream(
     ..stream,
     reader: ReadTimedOut,
@@ -855,7 +877,15 @@ fn admit_stream(
 
     False, True -> {
       let stream = new_stream(state, block.end_stream, None)
-      Ok(queue_response(state, stream_id, stream, 431, [], [], Omitted))
+      Ok(queue_response(
+        state,
+        stream_id,
+        stream,
+        431,
+        [],
+        [],
+        encoder.OmitLength,
+      ))
     }
 
     False, False -> start_request(state, block, fields)
@@ -904,7 +934,11 @@ fn start_request(
       let stream =
         Stream(
           ..new_stream(state, block.end_stream, Some(pid)),
-          is_head_request: request.method == http.Head,
+          request_kind: case request.method {
+            http.Head -> HeadRequest
+            http.Connect -> ConnectRequest
+            _method -> OrdinaryRequest
+          },
           expect_continue: !block.end_stream
             && content_length != Some(0)
             && request.method != http.Connect
@@ -912,7 +946,6 @@ fn start_request(
               header.0 == "expect"
               && field.has_continue_expectation(<<header.1:utf8>>)
             }),
-          is_connect_request: request.method == http.Connect,
           content_length:,
         )
 
@@ -933,14 +966,13 @@ fn new_stream(
   worker: option.Option(process.Pid),
 ) -> Stream {
   Stream(
-    is_head_request: False,
+    request_kind: OrdinaryRequest,
     expect_continue: False,
     outbound: AwaitingResponse,
     inbound: case end_stream {
       True -> InputDelivered
       False -> Receiving
     },
-    is_connect_request: False,
     worker:,
     send_window: state.peer_initial_window_size,
     recv_window: state.local_initial_window_size,
@@ -989,8 +1021,15 @@ fn receive_trailers(
             True -> stream_error(state, block.stream_id, frame.ProtocolError)
 
             False ->
-              Stream(..stream, inbound: EndStreamReceived, trailers:)
-              |> reply_to_body_reader(state, block.stream_id, _)
+              Stream(
+                ..stream,
+                inbound: EndStreamReceived,
+                trailers: case stream.reader {
+                  ReadTimedOut -> []
+                  NoReader | Waiting(_reader) -> trailers
+                },
+              )
+              |> process_request_body(state, block.stream_id, _)
               |> Ok
           }
         }
@@ -1247,7 +1286,7 @@ fn count_reset(state: State, stream: Stream) -> Result(State, ConnectionStop) {
     None -> Ok(state)
 
     Some(_pid) -> {
-      let now = monotonic_ms()
+      let now = connection.monotonic_ms()
       let resets = case
         now - state.resets.window_start > state.options.rapid_reset_window_ms
       {
@@ -1314,7 +1353,7 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
           update_or_remove_stream(
             state,
             stream_id,
-            discard_request_body(stream),
+            mark_body_read_timed_out(stream),
           )
         Error(Nil) -> state
       }
@@ -1322,7 +1361,7 @@ fn handle_command(state: State, command: http2.StreamCommand) -> State {
     http2.ReadBody(stream_id:, reader:) ->
       case dict.get(state.streams, stream_id) {
         Ok(Stream(reader: NoReader, ..) as stream) ->
-          reply_to_body_reader(
+          process_request_body(
             state,
             stream_id,
             Stream(..stream, reader: Waiting(reader)),
@@ -1391,7 +1430,7 @@ fn respond(
 ) -> State {
   let status = response.status
 
-  case encoder.response_plan(status, stream.is_head_request) {
+  case encoder.response_plan(status, stream.request_kind == HeadRequest) {
     encoder.InvalidStatus -> {
       logging.log(
         logging.Error,
@@ -1402,9 +1441,9 @@ fn respond(
     }
 
     encoder.HeadersOnly(length) ->
-      no_content(state, stream_id, stream, response, length)
+      queue_headers_only(state, stream_id, stream, response, length)
     encoder.HeadResponse ->
-      no_content(
+      queue_headers_only(
         state,
         stream_id,
         stream,
@@ -1421,26 +1460,41 @@ fn respond(
             status,
             response.headers,
             pieces,
-            Length(size),
+            encoder.SetLength(size),
           )
 
-        Error(_file_error) -> {
+        Error(UnexpectedStreamingBody) -> {
+          logging.log(
+            logging.Error,
+            "HTTP/2 worker forwarded a streaming response without a writer",
+          )
+          reset_stream(state, stream_id, frame.InternalError)
+        }
+        Error(FileOpenFailed) -> {
           logging.log(
             logging.Error,
             "Could not open the file of an HTTP/2 response",
           )
-          queue_response(state, stream_id, stream, 500, [], [], Length(0))
+          queue_response(
+            state,
+            stream_id,
+            stream,
+            500,
+            [],
+            [],
+            encoder.SetLength(0),
+          )
         }
       }
   }
 }
 
-fn no_content(
+fn queue_headers_only(
   state: State,
   stream_id: Int,
   stream: Stream,
   response: response.Response(connection.Body),
-  length: ContentLength,
+  length: encoder.ContentLengthPolicy,
 ) -> State {
   file.release_body(response.body)
   queue_response(
@@ -1454,12 +1508,17 @@ fn no_content(
   )
 }
 
+type OpenBodyError {
+  FileOpenFailed
+  UnexpectedStreamingBody
+}
+
 fn open_body(
   body: connection.Body,
   threshold: Int,
 ) -> Result(
   #(List(outbox.Piece), Int, List(connection.FileDescriptor)),
-  file.FileError,
+  OpenBodyError,
 ) {
   case body {
     connection.Bytes(tree) -> {
@@ -1479,18 +1538,23 @@ fn open_body(
     connection.File(connection.PendingFile(path:, offset:, length:))
       if length <= threshold
     -> {
-      use bits <- result.map(file.read_range(path, offset, length))
+      use bits <- result.map(
+        file.read_range(path, offset, length)
+        |> result.replace_error(FileOpenFailed),
+      )
       #([outbox.bytes(bits)], length, [])
     }
 
     connection.File(connection.PendingFile(path:, offset:, length:)) -> {
-      use descriptor <- result.map(file.open(path))
+      use descriptor <- result.map(
+        file.open(path) |> result.replace_error(FileOpenFailed),
+      )
       #([outbox.File(descriptor, offset, length)], length, [descriptor])
     }
 
     connection.Streaming(_streaming)
     | connection.Sse(_sse)
-    | connection.Websocket(_websocket) -> Ok(#([], 0, []))
+    | connection.Websocket(_websocket) -> Error(UnexpectedStreamingBody)
   }
 }
 
@@ -1501,23 +1565,31 @@ fn queue_response(
   status: Int,
   response_headers: List(#(String, String)),
   pieces: List(outbox.Piece),
-  length: ContentLength,
+  length: encoder.ContentLengthPolicy,
 ) -> State {
   case
     encoder.response_fields(
       status,
       response_headers,
       length,
-      stream.is_connect_request,
+      stream.request_kind == ConnectRequest,
       date(),
     )
   {
-    Error(UnsafeHeader(name)) -> {
+    Error(encoder.UnsafeHeader(name)) -> {
       log_unsafe_header(name)
 
       let state = queue_file_closes(state, stream.files)
       let stream = Stream(..stream, files: [])
-      queue_response(state, stream_id, stream, 500, [], [], Length(0))
+      queue_response(
+        state,
+        stream_id,
+        stream,
+        500,
+        [],
+        [],
+        encoder.SetLength(0),
+      )
     }
 
     Ok(fields) -> {
@@ -1561,12 +1633,12 @@ fn start_streaming(
     encoder.response_fields(
       status,
       response_headers,
-      Unknown,
-      stream.is_connect_request,
+      encoder.PreserveLength,
+      stream.request_kind == ConnectRequest,
       date(),
     )
   {
-    Error(UnsafeHeader(name)) -> {
+    Error(encoder.UnsafeHeader(name)) -> {
       log_unsafe_header(name)
 
       refuse_write(state, ack)
@@ -1692,7 +1764,7 @@ fn worker_exited(state: State, pid: process.Pid) -> State {
             EndStreamQueued -> False
           }
 
-          case unfinished, stream.is_connect_request {
+          case unfinished, stream.request_kind == ConnectRequest {
             True, True -> abort_stream(state, stream_id, stream, frame.Cancel)
             True, False ->
               abort_stream(state, stream_id, stream, frame.InternalError)
@@ -2039,7 +2111,7 @@ fn begin_shutdown(state: State) -> State {
       let reserve = shutdown_reserve_ms(timeout)
       let drain_timeout = timeout - reserve
       let parent_margin = reserve / 2
-      let deadline = monotonic_ms() + timeout - parent_margin
+      let deadline = connection.monotonic_ms() + timeout - parent_margin
 
       process.send_after(
         state.connection_messages,
@@ -2081,7 +2153,7 @@ fn initiate_goaway(state: State) -> State {
 }
 
 fn idle_timeout(state: State) -> Result(State, ConnectionStop) {
-  let idle_for = monotonic_ms() - state.last_activity
+  let idle_for = connection.monotonic_ms() - state.last_activity
   let timeout = state.options.idle_timeout_ms
   let quiet = dict.is_empty(state.streams) && children.count(state.workers) == 0
 
@@ -2111,7 +2183,7 @@ pub fn stop_workers(state: State) -> Nil {
         Some(deadline) -> deadline
         None -> {
           let grace = shutdown_reserve_ms(state.options.shutdown_timeout_ms) / 2
-          monotonic_ms() + grace
+          connection.monotonic_ms() + grace
         }
       }
       children.terminate(state.workers, state.connection_messages, deadline)
@@ -2121,9 +2193,6 @@ pub fn stop_workers(state: State) -> Nil {
 
 @external(erlang, "ewe_ffi", "message_queue_length")
 fn message_queue_length() -> Int
-
-@external(erlang, "ewe_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
 
 @external(erlang, "gnomon", "date")
 fn date() -> BitArray

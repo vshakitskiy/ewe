@@ -1,5 +1,6 @@
 import alpacki
 import ewe
+import ewe/internal/body
 import ewe/internal/connection
 import ewe/internal/http2/client
 import ewe/internal/http2/connection as stream
@@ -263,7 +264,7 @@ pub fn delayed_body_command_and_reply_expire_with_the_worker_read_test() -> Nil 
     let assert connection.Http2(input) = req.body
     let delayed =
       stream.RequestStream(..input, commands:, body_read_timeout_ms: 20)
-    let assert Error(stream.InvalidBody) = stream.read_body(delayed, 100)
+    let assert Error(body.InvalidBody) = stream.read_body(delayed, 100)
     let release = process.new_subject()
     process.send(finished, #(input.commands, release))
     let assert Ok(Nil) = process.receive(release, 2000)

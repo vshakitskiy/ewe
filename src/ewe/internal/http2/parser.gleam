@@ -1,7 +1,7 @@
 import ewe/internal/field
 import ewe/internal/target
 import gleam/http
-import gleam/http/request.{Request}
+import gleam/http/request
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
@@ -72,7 +72,7 @@ pub fn parse_request_fields(
         None -> Error(InvalidAuthority)
 
         Some(_port) ->
-          Request(
+          request.Request(
             method:,
             headers: headers(section),
             body: Nil,
@@ -137,7 +137,7 @@ fn build_request_from_fields(
   use Nil <- result.try(
     case
       target.has_request_path_form(method, origin)
-      && target.valid_request_target(path_and_query)
+      && target.has_valid_target_bytes(path_and_query)
     {
       True -> Ok(Nil)
       False -> Error(InvalidPath)
@@ -149,7 +149,7 @@ fn build_request_from_fields(
   }
   use #(host, port) <- result.map(resolve_authority(section, scheme))
 
-  Request(
+  request.Request(
     method:,
     headers: headers(section),
     body: Nil,
@@ -201,7 +201,7 @@ fn default_port(scheme: http.Scheme) -> Int {
 fn parse_authority(
   authority: BitArray,
 ) -> Result(#(String, option.Option(Int)), Malformed) {
-  case target.split_authority_host(authority) {
+  case target.parse_authority(authority) {
     Ok(#(host, port)) if host != <<>> -> Ok(#(unsafe_to_string(host), port))
     Ok(_empty_host) | Error(Nil) -> Error(InvalidAuthority)
   }
@@ -296,7 +296,7 @@ fn set_unique_pseudo_field(
     None, <<>> -> Error(MissingPseudoHeader)
 
     None, _value ->
-      case !validate_value_bytes || is_http2_field_value(value) {
+      case !validate_value_bytes || valid_field_value(value) {
         True -> set(Some(value))
         False -> Error(InvalidFieldValue)
       }
@@ -388,12 +388,12 @@ fn validate_field(
   kind: FieldKind,
 ) -> Result(#(String, String), Malformed) {
   let valid_name = case kind {
-    Header -> is_http2_header_name(name)
-    Trailer -> is_http2_field_name(name)
+    Header -> valid_initial_header_name(name)
+    Trailer -> valid_field_name(name)
   }
   let valid_value = case kind {
-    Header -> is_http2_header_value(value)
-    Trailer -> is_http2_field_value(value)
+    Header -> valid_initial_header_value(value)
+    Trailer -> valid_field_value(value)
   }
   case valid_name, valid_value {
     True, True -> Ok(#(unsafe_to_string(name), unsafe_to_string(value)))
@@ -428,13 +428,13 @@ fn split_query(path: String) -> Result(#(String, String), Nil)
 fn unsafe_to_string(bytes: BitArray) -> String
 
 @external(erlang, "ewe_ffi", "is_field_name")
-fn is_http2_field_name(name: BitArray) -> Bool
+fn valid_field_name(name: BitArray) -> Bool
 
 @external(erlang, "ewe_ffi", "is_field_value")
-fn is_http2_field_value(value: BitArray) -> Bool
+fn valid_field_value(value: BitArray) -> Bool
 
 @external(erlang, "ewe_ffi", "is_http2_header_name")
-fn is_http2_header_name(name: BitArray) -> Bool
+fn valid_initial_header_name(name: BitArray) -> Bool
 
 @external(erlang, "ewe_ffi", "is_http2_header_value")
-fn is_http2_header_value(value: BitArray) -> Bool
+fn valid_initial_header_value(value: BitArray) -> Bool

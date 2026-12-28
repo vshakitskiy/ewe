@@ -18,7 +18,7 @@ pub fn response_fields_replace_reserved_fields_and_preserve_regular_fields_test(
         #("content-length", "999"),
         #("x-ok", "v"),
       ],
-      encoder.Length(5),
+      encoder.SetLength(5),
       False,
       <<"now">>,
     )
@@ -40,7 +40,7 @@ pub fn unknown_length_preserves_the_handlers_content_length_test() -> Nil {
     encoder.response_fields(
       200,
       [#("content-length", "10")],
-      encoder.Unknown,
+      encoder.PreserveLength,
       False,
       <<"now">>,
     )
@@ -54,7 +54,7 @@ pub fn omitted_length_removes_the_handlers_content_length_test() -> Nil {
     encoder.response_fields(
       204,
       [#("content-length", "10")],
-      encoder.Omitted,
+      encoder.OmitLength,
       False,
       <<"now">>,
     )
@@ -66,7 +66,7 @@ pub fn set_cookie_is_never_indexed_test() -> Nil {
     encoder.response_fields(
       200,
       [#("set-cookie", "secret")],
-      encoder.Length(1),
+      encoder.SetLength(1),
       False,
       <<"now">>,
     )
@@ -86,7 +86,7 @@ pub fn unsafe_header_is_refused_test() -> Nil {
   assert encoder.response_fields(
       200,
       [#(name, value)],
-      encoder.Length(0),
+      encoder.SetLength(0),
       False,
       <<"now">>,
     )
@@ -96,9 +96,11 @@ pub fn unsafe_header_is_refused_test() -> Nil {
 pub fn connect_omits_length_only_on_success_test() -> Nil {
   let headers = [#("content-length", "7")]
   let assert Ok(success) =
-    encoder.response_fields(200, headers, encoder.Unknown, True, <<"now">>)
+    encoder.response_fields(200, headers, encoder.PreserveLength, True, <<
+      "now",
+    >>)
   let assert Ok(failure) =
-    encoder.response_fields(403, headers, encoder.Length(2), True, <<"now">>)
+    encoder.response_fields(403, headers, encoder.SetLength(2), True, <<"now">>)
   assert !list.any(success, fn(field) { field.name == <<"content-length">> })
   assert list.any(failure, fn(field) {
     field.name == <<"content-length">> && field.value == <<"2">>

@@ -140,7 +140,6 @@ fn finish_session(
   }
 
   http1_connection.ResponseStreamFinished(keep_alive:)
-  |> http1_connection.StreamSignal
   |> process.send(session_connection.request_signals, _)
 
   {

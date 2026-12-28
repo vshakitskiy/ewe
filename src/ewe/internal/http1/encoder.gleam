@@ -184,9 +184,19 @@ fn encode_body(
       )
 
     connection.Streaming(connection.StreamHandler(handler)) ->
-      encode_stream(state, status, keep_alive, version, handler)
+      encode_stream(state, status, keep_alive, version, <<>>, StreamingBody(
+        handler,
+        _,
+      ))
     connection.Sse(connection.SseHandler(handler)) ->
-      encode_sse(state, status, keep_alive, version, handler)
+      encode_stream(
+        state,
+        status,
+        keep_alive,
+        version,
+        <<"content-type: text/event-stream\r\ncache-control: no-cache\r\n">>,
+        SseBody(handler, _),
+      )
     connection.Websocket(..) -> bodyless(state, status, keep_alive, body)
   }
 }
@@ -225,51 +235,24 @@ fn encode_stream(
   status: Int,
   keep_alive: http1.KeepAlive,
   version: parser.Version,
-  handler: fn(connection.ResponseWriter) -> Nil,
+  headers: BitArray,
+  body: fn(http1.StreamFraming) -> ResponseBodyPlan,
 ) -> Encoded {
   case version {
     parser.Http11 ->
       Encoded(
         build_head(state, status, keep_alive, <<
+          headers:bits,
           "transfer-encoding: chunked\r\n",
         >>),
         keep_alive,
-        StreamingBody(handler:, framing: http1.ChunkedStream),
+        body(http1.ChunkedStream),
       )
-
     parser.Http10 ->
       Encoded(
-        build_head(state, status, http1.CloseAfterResponse, <<>>),
+        build_head(state, status, http1.CloseAfterResponse, headers),
         http1.CloseAfterResponse,
-        StreamingBody(handler:, framing: http1.CloseDelimitedStream),
-      )
-  }
-}
-
-fn encode_sse(
-  state: EncodeState,
-  status: Int,
-  keep_alive: http1.KeepAlive,
-  version: parser.Version,
-  handler: fn(connection.SseConnection) -> connection.Outcome,
-) -> Encoded {
-  case version {
-    parser.Http11 ->
-      Encoded(
-        build_head(state, status, keep_alive, <<
-          "content-type: text/event-stream\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\n",
-        >>),
-        keep_alive,
-        SseBody(handler:, framing: http1.ChunkedStream),
-      )
-
-    parser.Http10 ->
-      Encoded(
-        build_head(state, status, http1.CloseAfterResponse, <<
-          "content-type: text/event-stream\r\ncache-control: no-cache\r\n",
-        >>),
-        http1.CloseAfterResponse,
-        SseBody(handler:, framing: http1.CloseDelimitedStream),
+        body(http1.CloseDelimitedStream),
       )
   }
 }
@@ -387,7 +370,6 @@ fn signal_stream_finished(
   }
 
   http1.ResponseStreamFinished(keep_alive:)
-  |> http1.StreamSignal
   |> process.send(writer.request_signals, _)
 
   sent

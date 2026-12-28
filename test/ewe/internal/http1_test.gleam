@@ -1,6 +1,7 @@
 import ewe
 import ewe/internal/socket
 import gleam/bit_array
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/http/request
 import gleam/http/response
@@ -495,4 +496,104 @@ pub fn chunked_body_reads_append_trailers_after_original_headers_test() -> Nil {
     assert string.starts_with(wire, "HTTP/1.1 200")
     assert string.ends_with(wire, "\r\n\r\ndone")
   })
+}
+
+@external(erlang, "sys", "suspend")
+fn suspend(pid: process.Pid) -> atom.Atom
+
+@external(erlang, "sys", "resume")
+fn resume(pid: process.Pid) -> atom.Atom
+
+pub fn queued_request_precedes_its_idle_timeout_test() -> Nil {
+  let owner = process.new_subject()
+  let options =
+    ewe.Http1Options(..ewe.default_http1_options(), idle_timeout: 400)
+  let assert Ok(actor.Started(data: ewe.TcpSocketAddress(port:, ..), ..)) =
+    ewe.new(fn(req) {
+      case req.path {
+        "/" -> {
+          process.send(owner, process.self())
+          process.sleep(200)
+        }
+        _path -> Nil
+      }
+      response.new(200) |> response.set_body(ewe.Text(req.path))
+    })
+    |> ewe.with_http1(options)
+    |> ewe.listening_random
+    |> ewe.quiet
+    |> ewe.start
+  let assert Ok(client) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(client, <<"GET / HTTP/1.1\r\nHost: a\r\n\r\n">>)
+  let assert Ok(pid) = process.receive(owner, 1000)
+  let assert Ok(_response) = socket.receive_bytes(client, 1000)
+  let _status = suspend(pid)
+  process.sleep(260)
+  let sent = socket.send(client, <<next:utf8>>)
+  process.sleep(210)
+  let _status = resume(pid)
+  let assert Ok(Nil) = sent
+  assert string.ends_with(receive_to_eof(client, <<>>), "/next")
+  let assert Ok(idle) = socket.connect(port)
+  let assert Ok(Nil) = socket.send(idle, <<"GET / HTTP/1.1\r\n">>)
+  assert socket.receive_bytes(idle, 1200) == Error(socket.Closed)
+}
+
+pub fn auto_drain_limit_after_partial_read_test() -> Nil {
+  let options =
+    ewe.Http1Options(..ewe.default_http1_options(), auto_drain_limit: 2)
+  let assert Ok(actor.Started(data: ewe.TcpSocketAddress(port:, ..), ..)) =
+    ewe.new(fn(req) {
+      case req.path {
+        "/" -> {
+          let assert Ok(ewe.Chunk(<<"a">>, _rest)) =
+            ewe.read_body_chunk(req, 1, 10)
+          Nil
+        }
+        _path -> Nil
+      }
+      response.new(200) |> response.set_body(ewe.Text(req.path))
+    })
+    |> ewe.with_http1(options)
+    |> ewe.listening_random
+    |> ewe.quiet
+    |> ewe.start
+  list.each(
+    [
+      #("Content-Length: 4\r\n\r\nabcd", False),
+      #("Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n", False),
+      #(
+        "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n3\r\nbcd\r\n0\r\n\r\n",
+        False,
+      ),
+      #("Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", True),
+    ],
+    fn(fixture) {
+      let #(body, reused) = fixture
+      let assert Ok(client) = socket.connect(port)
+      let assert Ok(Nil) =
+        socket.send(client, <<
+          "POST / HTTP/1.1\r\nHost: a\r\n",
+          body:utf8,
+          next:utf8,
+        >>)
+      let wire = receive_to_eof(client, <<>>)
+      assert string.starts_with(wire, "HTTP/1.1 200")
+      assert string.ends_with(wire, "/next") == reused
+    },
+  )
+}
+
+pub fn http10_stream_closes_even_with_keep_alive_test() -> Nil {
+  let port = serve(body_handler)
+  let assert Ok(client) = socket.connect(port)
+  let assert Ok(Nil) =
+    socket.send(client, <<
+      "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", next:utf8,
+    >>)
+  let wire = receive_to_eof(client, <<>>)
+  assert string.contains(wire, "connection: close\r\n")
+  assert !string.contains(wire, "transfer-encoding:")
+  assert string.ends_with(wire, "\r\n\r\nok")
 }

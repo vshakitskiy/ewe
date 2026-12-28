@@ -83,7 +83,7 @@ pub type Next(user_state, user_message) {
 }
 
 pub type ConnectionMessage {
-  IdleTimeout
+  IdleTimeout(deadline_ms: Int)
   Http2HandshakeTimeout
   Http2IdleTimeout
   Http2SupervisorCall(dynamic.Dynamic)
@@ -137,8 +137,9 @@ pub fn append_buffer(buffer: BitArray, data: BitArray) -> BitArray {
 pub fn start_idle_timer(
   timeout_to: process.Subject(ConnectionMessage),
   timeout_ms: Int,
+  deadline_ms: Int,
 ) -> process.Timer {
-  process.send_after(timeout_to, timeout_ms, IdleTimeout)
+  process.send_after(timeout_to, timeout_ms, IdleTimeout(deadline_ms))
 }
 
 @external(erlang, "ewe_ffi", "monotonic_ms")

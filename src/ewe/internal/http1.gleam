@@ -1,3 +1,4 @@
+import ewe/internal/body
 import ewe/internal/connection
 import ewe/internal/file
 import ewe/internal/http1/connection as http1
@@ -66,19 +67,6 @@ pub fn handle_message(state: State, connection: tup.Connection) -> Next {
 
       Close
     }
-  }
-}
-
-pub fn rearm_idle_timer(state: State) -> Result(State, Nil) {
-  let remaining = state.idle_deadline_ms - connection.monotonic_ms()
-  case remaining > 0 {
-    True -> {
-      let idle_timer =
-        connection.start_idle_timer(state.connection_messages, remaining)
-      Ok(State(..state, idle_timer:))
-    }
-
-    False -> Error(Nil)
   }
 }
 
@@ -208,6 +196,17 @@ fn send_error_response(
   Nil
 }
 
+pub fn rearm_idle_timer(state: State) -> State {
+  let remaining = state.idle_deadline_ms - connection.monotonic_ms()
+  let idle_timer =
+    connection.start_idle_timer(
+      state.connection_messages,
+      int.max(0, remaining),
+      state.idle_deadline_ms,
+    )
+  State(..state, idle_timer:)
+}
+
 fn await_next_request(
   state: State,
   buffer: BitArray,
@@ -312,8 +311,7 @@ fn send_response(
         Ok(Nil) -> {
           let drained = drain_request_signals(request_signals)
           case drained.stream {
-            option.Some(http1.ResponseStreamFinished(keep_alive:)) ->
-              Ok(to_sent(keep_alive, date_cache))
+            option.Some(keep_alive) -> Ok(to_sent(keep_alive, date_cache))
             option.None -> Ok(SentClose)
           }
         }
@@ -347,7 +345,7 @@ fn send_response(
 
       let drained = drain_request_signals(request_signals)
       let stream_keep_alive = case drained.stream {
-        option.Some(http1.ResponseStreamFinished(keep_alive:)) -> keep_alive
+        option.Some(keep_alive) -> keep_alive
         option.None -> http1.CloseAfterResponse
       }
 
@@ -411,7 +409,7 @@ fn prepare_request_remainder(
 type RequestSignals {
   RequestSignals(
     body: option.Option(http1.BodySignal),
-    stream: option.Option(http1.StreamSignal),
+    stream: option.Option(http1.KeepAlive),
   )
 }
 
@@ -435,10 +433,10 @@ fn collect_request_signals(
         RequestSignals(..acc, body: option.Some(signal)),
       )
 
-    Ok(http1.StreamSignal(signal)) ->
+    Ok(http1.ResponseStreamFinished(keep_alive)) ->
       collect_request_signals(
         request_signals,
-        RequestSignals(..acc, stream: option.Some(signal)),
+        RequestSignals(..acc, stream: option.Some(keep_alive)),
       )
 
     Error(Nil) -> acc
@@ -463,22 +461,17 @@ fn drain_body_with_limit(
   options: http1.Options,
 ) -> RequestRemainder {
   case read_next_body_slice(reader, options.auto_drain_chunk_bytes, limit) {
-    Ok(PulledChunk(_data, next)) -> drain_body_with_limit(next, limit, options)
-    Ok(PulledDone(_trailers, leftover)) ->
+    Ok(BodyChunk(_data, next)) -> drain_body_with_limit(next, limit, options)
+    Ok(BodyEnd(_trailers, leftover)) ->
       RequestRemainder(leftover, http1.KeepAlive)
     Error(_reason) -> RequestRemainder(<<>>, http1.CloseAfterResponse)
   }
 }
 
-pub type BodyError {
-  BodyTooLarge
-  InvalidBody
-}
-
 pub fn read_body(
   reader: http1.RequestBodyReader,
   limit: Int,
-) -> Result(#(BitArray, List(#(String, String))), BodyError) {
+) -> Result(#(BitArray, List(#(String, String))), body.BodyError) {
   let http1.RequestBodyReader(request_signals:, framing:, ..) = reader
 
   case framing, consume_body(reader, limit, []) {
@@ -490,7 +483,7 @@ pub fn read_body(
       Ok(#(body, trailers))
     }
 
-    http1.Fixed(_length), Error(BodyTooLarge) -> Error(BodyTooLarge)
+    http1.Fixed(_length), Error(body.BodyTooLarge) -> Error(body.BodyTooLarge)
 
     _framing, Error(error) -> {
       send_body_signal(request_signals, http1.BodyAbandoned)
@@ -515,11 +508,11 @@ pub fn read_body_chunk(
   reader: http1.RequestBodyReader,
   max_chunk_bytes max_chunk_bytes: Int,
   limit limit: Int,
-) -> Result(BodyReadEvent, BodyError) {
+) -> Result(BodyReadEvent, body.BodyError) {
   let request_signals = reader.request_signals
 
   case read_next_body_slice(reader, max_chunk_bytes, limit) {
-    Ok(PulledChunk(data, next)) -> {
+    Ok(BodyChunk(data, next)) -> {
       let http1.RequestBodyReader(
         unread_buffer:,
         bytes_read:,
@@ -534,7 +527,7 @@ pub fn read_body_chunk(
       Ok(Chunk(data, next))
     }
 
-    Ok(PulledDone(trailers, leftover)) -> {
+    Ok(BodyEnd(trailers, leftover)) -> {
       send_body_signal(
         request_signals,
         http1.BodyDrained(next_request_bytes: leftover),
@@ -555,11 +548,11 @@ fn consume_body(
   reader: http1.RequestBodyReader,
   limit: Int,
   chunks: List(BitArray),
-) -> Result(#(BitArray, List(#(String, String)), BitArray), BodyError) {
+) -> Result(#(BitArray, List(#(String, String)), BitArray), body.BodyError) {
   case read_next_body_slice(reader, limit, limit) {
-    Ok(PulledChunk(data, next)) -> consume_body(next, limit, [data, ..chunks])
+    Ok(BodyChunk(data, next)) -> consume_body(next, limit, [data, ..chunks])
 
-    Ok(PulledDone(trailers, leftover)) -> {
+    Ok(BodyEnd(trailers, leftover)) -> {
       let body = case chunks {
         [] -> <<>>
         [chunk] -> chunk
@@ -575,51 +568,39 @@ fn consume_body(
 
 fn to_body_result(
   result: Result(a, parser.ParseError),
-) -> Result(a, BodyError) {
+) -> Result(a, body.BodyError) {
   case result {
     Ok(value) -> Ok(value)
-    Error(parser.ChunkTooLarge) -> Error(BodyTooLarge)
-    Error(_other) -> Error(InvalidBody)
+    Error(parser.ChunkTooLarge) -> Error(body.BodyTooLarge)
+    Error(_other) -> Error(body.InvalidBody)
   }
 }
 
-pub type BodyPull {
-  PulledChunk(data: BitArray, reader: http1.RequestBodyReader)
-  PulledDone(trailers: List(#(String, String)), next_request_bytes: BitArray)
+pub type BodyReadResult {
+  BodyChunk(data: BitArray, reader: http1.RequestBodyReader)
+  BodyEnd(trailers: List(#(String, String)), next_request_bytes: BitArray)
 }
 
-pub fn read_next_body_slice(
+fn read_next_body_slice(
   reader: http1.RequestBodyReader,
   max_chunk_bytes: Int,
   limit: Int,
-) -> Result(BodyPull, BodyError) {
-  let http1.RequestBodyReader(
-    unread_buffer: buffer,
-    framing:,
-    bytes_read:,
-    chunk_bytes_remaining:,
-    ..,
-  ) = reader
+) -> Result(BodyReadResult, body.BodyError) {
+  let http1.RequestBodyReader(unread_buffer: buffer, framing:, ..) = reader
 
   case framing {
-    http1.NoBody -> Ok(PulledDone([], buffer))
-    http1.Fixed(length) if length > limit -> Error(BodyTooLarge)
+    http1.NoBody -> Ok(BodyEnd([], buffer))
+    http1.Fixed(length) if length > limit -> Error(body.BodyTooLarge)
 
     http1.Fixed(length) ->
       send_continue(reader)
-      |> pull_fixed_chunk(length, bytes_read, max_chunk_bytes)
+      |> pull_fixed_chunk(length, max_chunk_bytes)
       |> to_body_result
 
     http1.Chunked -> {
       let reader = send_continue(reader)
 
-      pull_chunked_body_slice(
-        reader,
-        limit,
-        bytes_read,
-        chunk_bytes_remaining,
-        max_chunk_bytes,
-      )
+      pull_chunked_body_slice(reader, limit, max_chunk_bytes)
       |> to_body_result
     }
   }
@@ -640,14 +621,13 @@ fn send_continue(reader: http1.RequestBodyReader) -> http1.RequestBodyReader {
 fn pull_fixed_chunk(
   reader: http1.RequestBodyReader,
   length: Int,
-  bytes_read: Int,
   max_chunk_bytes: Int,
-) -> Result(BodyPull, parser.ParseError) {
+) -> Result(BodyReadResult, parser.ParseError) {
   let http1.RequestBodyReader(transport:, socket:, unread_buffer: buffer, ..) =
     reader
 
-  case length - bytes_read {
-    0 -> Ok(PulledDone([], buffer))
+  case length - reader.bytes_read {
+    0 -> Ok(BodyEnd([], buffer))
 
     remaining -> {
       let slice_bytes = int.min(remaining, max_chunk_bytes)
@@ -662,9 +642,9 @@ fn pull_fixed_chunk(
         http1.RequestBodyReader(
           ..reader,
           unread_buffer: leftover,
-          bytes_read: bytes_read + slice_bytes,
+          bytes_read: reader.bytes_read + slice_bytes,
         )
-      Ok(PulledChunk(data, reader))
+      Ok(BodyChunk(data, reader))
     }
   }
 }
@@ -699,11 +679,11 @@ fn read_exact(
 fn pull_chunked_body_slice(
   reader: http1.RequestBodyReader,
   limit: Int,
-  bytes_read: Int,
-  chunk_bytes_remaining: Int,
   max_chunk_bytes: Int,
-) -> Result(BodyPull, parser.ParseError) {
+) -> Result(BodyReadResult, parser.ParseError) {
   let http1.RequestBodyReader(
+    bytes_read:,
+    chunk_bytes_remaining:,
     transport:,
     socket:,
     unread_buffer: buffer,
@@ -741,27 +721,26 @@ fn pull_chunked_body_slice(
             )
           })
 
-          Ok(PulledDone(trailers, buffer))
+          Ok(BodyEnd(trailers, buffer))
         }
 
         size if bytes_read + size > limit -> Error(parser.ChunkTooLarge)
         size ->
           http1.RequestBodyReader(..reader, unread_buffer: buffer)
-          |> take_chunk_slice(bytes_read, size, max_chunk_bytes)
+          |> take_chunk_slice(size, max_chunk_bytes)
       }
     }
 
-    remaining ->
-      take_chunk_slice(reader, bytes_read, remaining, max_chunk_bytes)
+    remaining if bytes_read + remaining > limit -> Error(parser.ChunkTooLarge)
+    remaining -> take_chunk_slice(reader, remaining, max_chunk_bytes)
   }
 }
 
 fn take_chunk_slice(
   reader: http1.RequestBodyReader,
-  bytes_read: Int,
   chunk_bytes_remaining: Int,
   max_chunk_bytes: Int,
-) -> Result(BodyPull, parser.ParseError) {
+) -> Result(BodyReadResult, parser.ParseError) {
   let http1.RequestBodyReader(transport:, socket:, unread_buffer: buffer, ..) =
     reader
 
@@ -785,10 +764,10 @@ fn take_chunk_slice(
     http1.RequestBodyReader(
       ..reader,
       unread_buffer: buffer,
-      bytes_read: bytes_read + slice_bytes,
+      bytes_read: reader.bytes_read + slice_bytes,
       chunk_bytes_remaining: chunk_bytes_remaining - slice_bytes,
     )
-  Ok(PulledChunk(data, reader))
+  Ok(BodyChunk(data, reader))
 }
 
 fn read_until_parsed(

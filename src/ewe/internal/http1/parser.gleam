@@ -207,10 +207,12 @@ fn parse_request_line(
 
   use #(method, target_and_version) <- try_step(parse_method(line))
 
-  use #(target, version) <- try_step(parse_target_version(target_and_version))
+  use #(raw_target, version) <- try_step(parse_target_version(
+    target_and_version,
+  ))
 
-  case target.valid_request_target(target) {
-    True -> StepDone(#(method, target, version, remaining))
+  case target.has_valid_target_bytes(raw_target) {
+    True -> StepDone(#(method, raw_target, version, remaining))
     False -> ParseError(BadTarget)
   }
 }
@@ -324,7 +326,7 @@ fn resolve_target(
 ) -> ParseStep(#(String, option.Option(Int), String, option.Option(String))) {
   case method {
     http.Connect ->
-      case target.split_authority_host(target) {
+      case target.parse_authority(target) {
         Ok(#(host, option.Some(_port) as port)) if host != <<>> -> {
           use _header_host <- try_step(resolve_host(version, header_host))
           case bit_array.to_string(host) {
@@ -427,7 +429,7 @@ fn split_authority(
 
   case bits {
     <<authority:bytes-size(position), origin:bits>> ->
-      case target.split_authority_host(authority) {
+      case target.parse_authority(authority) {
         Ok(#(host, port)) if host != <<>> -> {
           use host <- try_step(decode_utf8_component(host, BadTarget))
 
@@ -713,7 +715,7 @@ fn record_header_metadata(
         option.Some(_host) -> ParseError(DuplicateHost)
 
         option.None ->
-          case target.split_authority_host(value) {
+          case target.parse_authority(value) {
             Ok(#(host, port)) -> {
               let host = option.Some(#(unsafe_to_string(host), port))
               StepDone(HeaderState(..state, host:))

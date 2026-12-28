@@ -51,6 +51,7 @@ pub fn on_init(
       connection.start_idle_timer(
         connection_messages,
         http1_options.idle_timeout_ms,
+        idle_deadline_ms,
       )
     let detecting = fn(allowed_protocols) {
       Detecting(Detection(
@@ -107,13 +108,13 @@ pub fn handle_message(
     Http2(state), message ->
       http2.handle_message(state, message, connection)
       |> from_http2
-    Detecting(..), tup.User(connection.IdleTimeout) -> stop_idle()
+    Detecting(..), tup.User(connection.IdleTimeout(_deadline)) -> stop_idle()
 
-    Http1(state), tup.User(connection.IdleTimeout) ->
-      case http1.rearm_idle_timer(state) {
-        Ok(state) -> tup.continue(Http1(state))
-        Error(Nil) -> stop_idle()
-      }
+    Http1(current), tup.User(connection.IdleTimeout(deadline))
+      if current.idle_deadline_ms == deadline
+    -> stop_idle()
+    Http1(current), tup.User(connection.IdleTimeout(_previous_deadline)) ->
+      tup.continue(Http1(http1.rearm_idle_timer(current)))
 
     Detecting(..), tup.User(_message) | Http1(..), tup.User(_message) ->
       tup.continue(state)

@@ -1,3 +1,4 @@
+import ewe/internal/body
 import gleam/bit_array
 import gleam/bytes_tree
 import gleam/dynamic
@@ -168,15 +169,10 @@ pub fn reference_to_subject_tag(
 @external(erlang, "ewe_ffi", "is_shutdown")
 pub fn is_shutdown(reason: dynamic.Dynamic) -> Bool
 
-pub type BodyError {
-  BodyTooLarge
-  InvalidBody
-}
-
 pub fn read_body(
   stream: RequestStream,
   limit: Int,
-) -> Result(#(BitArray, List(#(String, String))), BodyError) {
+) -> Result(#(BitArray, List(#(String, String))), body.BodyError) {
   case stream.has_body {
     False -> Ok(#(<<>>, []))
     True -> read_all(stream, limit, bytes_tree.new())
@@ -187,14 +183,14 @@ fn read_all(
   stream: RequestStream,
   limit: Int,
   acc: bytes_tree.BytesTree,
-) -> Result(#(BitArray, List(#(String, String))), BodyError) {
+) -> Result(#(BitArray, List(#(String, String))), body.BodyError) {
   case next_chunk(stream) {
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(#(bytes_tree.to_bit_array(acc), trailers))
 
     Ok(Chunk(data, stream)) ->
       case stream.body_bytes_received > limit {
-        True -> Error(BodyTooLarge)
+        True -> Error(body.BodyTooLarge)
         False -> read_all(stream, limit, bytes_tree.append(acc, data))
       }
   }
@@ -209,13 +205,13 @@ pub fn read_body_chunk(
   stream: RequestStream,
   max_chunk_bytes max_chunk_bytes: Int,
   limit limit: Int,
-) -> Result(BodyReadEvent, BodyError) {
+) -> Result(BodyReadEvent, body.BodyError) {
   case next_chunk(stream) {
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(Done(trailers))
 
     Ok(Chunk(_data, stream)) if stream.body_bytes_received > limit ->
-      Error(BodyTooLarge)
+      Error(body.BodyTooLarge)
 
     Ok(Chunk(data, stream)) ->
       case data {
@@ -227,7 +223,7 @@ pub fn read_body_chunk(
   }
 }
 
-fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, BodyError) {
+fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, body.BodyError) {
   case stream.has_body, stream.pending_body_bytes, stream.pending_trailers {
     False, _pending, _trailers -> Ok(Done([]))
     True, <<>>, option.Some(trailers) -> Ok(Done(trailers))
@@ -268,7 +264,7 @@ pub fn send_body_event(reader: BodyReader, event: BodyEvent) -> Nil {
 
 fn request_body_chunk(
   stream: RequestStream,
-) -> Result(BodyReadEvent, BodyError) {
+) -> Result(BodyReadEvent, body.BodyError) {
   let reply = new_reply_alias()
   let reader = TimedReader(reply, monotonic_ms() + stream.body_read_timeout_ms)
   process.send(stream.commands, ReadBody(stream.stream_id, reader))
@@ -284,9 +280,9 @@ fn request_body_chunk(
         )
       let _late_reply: Result(BodyEvent, Nil) = process.receive(replies, 0)
       process.send(stream.commands, BodyReadTimedOut(stream.stream_id))
-      Error(InvalidBody)
+      Error(body.InvalidBody)
     }
-    Error(_interrupted) | Ok(ReadFailed) -> Error(InvalidBody)
+    Error(_interrupted) | Ok(ReadFailed) -> Error(body.InvalidBody)
     Ok(DoneEvent(trailers)) -> Ok(Done(trailers))
     Ok(ChunkEvent(data)) ->
       Ok(Chunk(data, count_received_body_bytes(stream, data)))

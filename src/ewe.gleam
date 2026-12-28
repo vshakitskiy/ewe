@@ -149,6 +149,7 @@
 ////   )
 //// </script>
 
+import ewe/internal/body
 import ewe/internal/connection
 import ewe/internal/file
 import ewe/internal/handler
@@ -403,26 +404,16 @@ pub type Http1Options {
 
 /// Get the default HTTP/1 limits and timeouts.
 pub fn default_http1_options() -> Http1Options {
-  let http1_connection.Options(
-    max_request_line_bytes: max_request_line,
-    max_header_line_bytes: max_header_line,
-    max_headers:,
-    max_chunk_size_line_bytes: max_chunk_size_line,
-    idle_timeout_ms: idle_timeout,
-    body_read_timeout_ms: body_read_timeout,
-    auto_drain_limit_bytes: auto_drain_limit,
-    auto_drain_chunk_bytes:,
-  ) = http1_connection.default_options()
-
+  let defaults = http1_connection.default_options()
   Http1Options(
-    max_request_line:,
-    max_header_line:,
-    max_headers:,
-    max_chunk_size_line:,
-    idle_timeout:,
-    body_read_timeout:,
-    auto_drain_limit:,
-    auto_drain_chunk_bytes:,
+    max_request_line: defaults.max_request_line_bytes,
+    max_header_line: defaults.max_header_line_bytes,
+    max_headers: defaults.max_headers,
+    max_chunk_size_line: defaults.max_chunk_size_line_bytes,
+    idle_timeout: defaults.idle_timeout_ms,
+    body_read_timeout: defaults.body_read_timeout_ms,
+    auto_drain_limit: defaults.auto_drain_limit_bytes,
+    auto_drain_chunk_bytes: defaults.auto_drain_chunk_bytes,
   )
 }
 
@@ -608,45 +599,25 @@ pub type Http2Options {
 
 /// Get the default HTTP/2 limits and timeouts.
 pub fn default_http2_options() -> Http2Options {
-  let http2_connection.Options(
-    max_concurrent_streams:,
-    initial_window_size:,
-    max_frame_size:,
-    max_header_list_size:,
-    header_table_size:,
-    max_continuation_frames:,
-    max_header_block_bytes:,
-    rapid_reset_window_ms:,
-    rapid_reset_threshold:,
-    handshake_timeout_ms:,
-    shutdown_timeout_ms: _shutdown_timeout,
-    idle_timeout_ms:,
-    recv_window_low_water_mark:,
-    recv_window_high_water_mark:,
-    file_read_threshold:,
-    body_read_timeout_ms: body_read_timeout,
-    websocket:,
-    write_ack_threshold_bytes: send_buffer_limit,
-  ) = http2_connection.default_options()
-
+  let defaults = http2_connection.default_options()
   Http2Options(
-    max_concurrent_streams:,
-    initial_window_size:,
-    max_frame_size:,
-    max_header_list_size:,
-    header_table_size:,
-    max_continuation_frames:,
-    max_header_block_bytes:,
-    rapid_reset_window: rapid_reset_window_ms,
-    rapid_reset_threshold:,
-    handshake_timeout: handshake_timeout_ms,
-    idle_timeout: idle_timeout_ms,
-    recv_window_low_water_mark:,
-    recv_window_high_water_mark:,
-    file_read_threshold:,
-    body_read_timeout:,
-    websocket:,
-    send_buffer_limit:,
+    max_concurrent_streams: defaults.max_concurrent_streams,
+    initial_window_size: defaults.initial_window_size,
+    max_frame_size: defaults.max_frame_size,
+    max_header_list_size: defaults.max_header_list_size,
+    header_table_size: defaults.header_table_size,
+    max_continuation_frames: defaults.max_continuation_frames,
+    max_header_block_bytes: defaults.max_header_block_bytes,
+    rapid_reset_window: defaults.rapid_reset_window_ms,
+    rapid_reset_threshold: defaults.rapid_reset_threshold,
+    handshake_timeout: defaults.handshake_timeout_ms,
+    idle_timeout: defaults.idle_timeout_ms,
+    recv_window_low_water_mark: defaults.recv_window_low_water_mark,
+    recv_window_high_water_mark: defaults.recv_window_high_water_mark,
+    file_read_threshold: defaults.file_read_threshold,
+    body_read_timeout: defaults.body_read_timeout_ms,
+    websocket: defaults.websocket,
+    send_buffer_limit: defaults.write_ack_threshold_bytes,
   )
 }
 
@@ -1246,10 +1217,10 @@ pub type BodyError {
   InvalidBody
 }
 
-fn from_internal_http1_body_error(error: http1.BodyError) -> BodyError {
+fn from_internal_body_error(error: body.BodyError) -> BodyError {
   case error {
-    http1.BodyTooLarge -> BodyTooLarge
-    http1.InvalidBody -> InvalidBody
+    body.BodyTooLarge -> BodyTooLarge
+    body.InvalidBody -> InvalidBody
   }
 }
 
@@ -1275,10 +1246,10 @@ pub fn read_body(
   let read = case req.body {
     connection.Http1(connection) ->
       http1.read_body(connection, limit)
-      |> result.map_error(from_internal_http1_body_error)
+      |> result.map_error(from_internal_body_error)
     connection.Http2(connection) ->
       http2_connection.read_body(connection, limit)
-      |> result.map_error(from_internal_http2_body_error)
+      |> result.map_error(from_internal_body_error)
   }
 
   use #(body, trailers) <- result.map(read)
@@ -1293,15 +1264,6 @@ fn with_trailers(
   case trailers {
     [] -> req.headers
     _trailers -> list.append(req.headers, trailers)
-  }
-}
-
-fn from_internal_http2_body_error(
-  error: http2_connection.BodyError,
-) -> BodyError {
-  case error {
-    http2_connection.BodyTooLarge -> BodyTooLarge
-    http2_connection.InvalidBody -> InvalidBody
   }
 }
 
@@ -1347,7 +1309,7 @@ pub fn read_body_chunk(
         Ok(http1.Chunk(data, connection)) ->
           Ok(request_body_chunk_event(req, data, connection.Http1(connection)))
         Ok(http1.Done(trailers)) -> Ok(request_body_done_event(req, trailers))
-        Error(error) -> Error(from_internal_http1_body_error(error))
+        Error(error) -> Error(from_internal_body_error(error))
       }
 
     connection.Http2(connection) -> {
@@ -1359,7 +1321,7 @@ pub fn read_body_chunk(
           Ok(request_body_chunk_event(req, data, connection.Http2(connection)))
         Ok(http2_connection.Done(trailers)) ->
           Ok(request_body_done_event(req, trailers))
-        Error(error) -> Error(from_internal_http2_body_error(error))
+        Error(error) -> Error(from_internal_body_error(error))
       }
     }
   }
@@ -1961,7 +1923,7 @@ pub fn websocket(
     |> to_internal_next
   }
 
-  let socket = fn(conn) {
+  let run_session = fn(conn) {
     case conn {
       connection.Http1Websocket(conn) ->
         http1_websocket.run(conn, on_init, handler, on_close)
@@ -1979,7 +1941,7 @@ pub fn websocket(
             headers: handshake_headers(accept_value, compression),
             body: Websocket(connection.WebsocketSession(
               compression:,
-              handler: socket,
+              handler: run_session,
             )),
           )
         }
@@ -2003,7 +1965,7 @@ pub fn websocket(
             headers: extension_headers(compression),
             body: Websocket(connection.WebsocketSession(
               compression:,
-              handler: socket,
+              handler: run_session,
             )),
           )
         }

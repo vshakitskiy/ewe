@@ -53,7 +53,7 @@ const ascii_tilde = 126
 
 const ascii_hyphen = 45
 
-pub fn split_authority_host(
+pub fn parse_authority(
   value: BitArray,
 ) -> Result(#(BitArray, option.Option(Int)), Nil) {
   use parsed <- result.try(split_host_port(value))
@@ -146,11 +146,11 @@ const ascii_space = 32
 
 const ascii_delete = 127
 
-pub fn valid_request_target(target: BitArray) -> Bool {
+pub fn has_valid_target_bytes(target: BitArray) -> Bool {
   case target {
     <<"#", _fragment:bits>> -> False
     <<byte, rest:bits>> if byte > ascii_space && byte != ascii_delete ->
-      valid_request_target(rest)
+      has_valid_target_bytes(rest)
     <<>> -> True
     _invalid -> False
   }

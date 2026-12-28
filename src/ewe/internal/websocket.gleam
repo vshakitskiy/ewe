@@ -213,7 +213,7 @@ fn cleanup_session(
   outcome
 }
 
-pub fn close_reason(error: websocks.ProcessError) -> websocks.CloseReason {
+fn close_reason(error: websocks.ProcessError) -> websocks.CloseReason {
   let code = case error {
     websocks.ResolveFailed(websocks.NotUtf8)
     | websocks.ResolveFailed(websocks.DecompressionFailed) ->
