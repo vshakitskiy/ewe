@@ -18,6 +18,7 @@ pub fn start(
   stream_id: Int,
   request: request.Request(connection.Connection),
   handler: connection.Handler,
+  websocket_limits: websocks.Limits,
 ) -> process.Pid {
   use <- process.spawn
 
@@ -34,6 +35,7 @@ pub fn start(
         stream_id,
         response,
         request.method,
+        websocket_limits,
       )
 
     Error(details) -> {
@@ -52,6 +54,7 @@ fn dispatch_response(
   stream_id: Int,
   response: response.Response(connection.Body),
   method: http.Method,
+  websocket_limits: websocks.Limits,
 ) -> Nil {
   let plan = encoder.response_plan(response.status, method == http.Head)
   case response.body, plan {
@@ -68,7 +71,8 @@ fn dispatch_response(
 
       http2.WebsocketStream(
         writer:,
-        context: websocks.create_context(compression, websocks.Server),
+        context: websocks.create_context(compression, websocks.Server)
+          |> websocks.with_limits(websocket_limits),
         body_events: process.new_subject(),
         lifecycle_signals:,
       )

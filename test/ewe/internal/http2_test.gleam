@@ -2274,28 +2274,65 @@ pub fn failed_websocket_init_resets_only_its_stream_test() -> Nil {
   assert process.receive(closed, 0) == Error(Nil)
 }
 
-pub fn websocket_over_extended_connect_test() -> Nil {
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    ewe.websocket(
-      request: req,
-      on_init: fn(_conn, selector) { #(Nil, selector) },
-      handler: fn(conn, state, message) {
-        case message {
-          ewe.TextFrame(text) -> {
-            let assert Ok(Nil) = ewe.send_text_frame(conn, text)
-            ewe.continue(state)
-          }
-
-          ewe.BinaryFrame(_data) | ewe.UserMessage(_message) ->
-            ewe.continue(state)
+fn websocket_echo(
+  req: request.Request(ewe.Connection),
+) -> response.Response(ewe.Body) {
+  ewe.websocket(
+    request: req,
+    on_init: fn(_conn, selector) { #(Nil, selector) },
+    handler: fn(conn, state, message) {
+      case message {
+        ewe.TextFrame(text) -> {
+          let assert Ok(Nil) = ewe.send_text_frame(conn, text)
+          ewe.continue(state)
         }
-      },
-      on_close: fn(_state) { Nil },
-    )
-  }
 
+        ewe.BinaryFrame(_data) | ewe.UserMessage(_message) ->
+          ewe.continue(state)
+      }
+    },
+    on_close: fn(_state) { Nil },
+  )
+}
+
+pub fn websocket_limits_apply_to_extended_connect_test() -> Nil {
+  let options =
+    ewe.Http2Options(
+      ..ewe.default_http2_options(),
+      max_websocket_frame_size: 2,
+      max_websocket_message_size: 3,
+    )
+  let port = client.serve_with(websocket_echo, options)
+  list.each(
+    [
+      <<0x81, 0x83, 0:32, "abc">>,
+      <<0x01, 0x82, 0:32, "ab", 0x80, 0x82, 0:32, "cd">>,
+    ],
+    fn(data) {
+      let client =
+        client.handshake(port, [])
+        |> client.headers(1, websocket_request(), False)
+      let assert #(frame.Headers(stream_id: 1, end_stream: False, ..), client) =
+        client.receive(client)
+      let #(echoed, client) =
+        client.data(
+          client,
+          1,
+          <<0x01, 0x82, 0:32, "ab", 0x80, 0x81, 0:32, "c">>,
+          False,
+        )
+        |> client.receive
+      assert echoed == frame.Data(1, False, <<0x81, 3, "abc">>, 5)
+      let #(closed, _client) =
+        client.data(client, 1, data, False) |> client.receive
+      assert closed == frame.Data(1, True, <<0x88, 2, 1009:16>>, 4)
+    },
+  )
+}
+
+pub fn websocket_over_extended_connect_test() -> Nil {
   let client =
-    client.serve(handler)
+    client.serve(websocket_echo)
     |> client.handshake([])
     |> client.headers(1, websocket_request(), False)
   let #(headers, client) = client.receive(client)

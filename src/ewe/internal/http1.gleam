@@ -323,7 +323,9 @@ fn send_response(
       let _timeout = process.receive(state.connection_messages, 0)
       use Nil <- result.try(socket.send(transport, socket, head))
 
-      let context = websocks.create_context(compression, websocks.Server)
+      let context =
+        websocks.create_context(compression, websocks.Server)
+        |> websocks.with_limits(state.options.websocket_limits)
       let outcome =
         http1.WebsocketConnection(transport:, socket:, context:)
         |> connection.Http1Websocket

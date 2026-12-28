@@ -10,6 +10,7 @@ import websocks
 
 pub type Options {
   Options(
+    websocket_limits: websocks.Limits,
     max_concurrent_streams: option.Option(Int),
     initial_window_size: Int,
     max_frame_size: Int,
@@ -35,6 +36,7 @@ pub const default_shutdown_timeout_ms = 15_000
 
 pub fn default_options() -> Options {
   Options(
+    websocket_limits: websocks.default_limits,
     max_concurrent_streams: option.Some(100),
     initial_window_size: 262_144,
     max_frame_size: 16_384,

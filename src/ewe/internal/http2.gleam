@@ -930,6 +930,7 @@ fn start_request(
           stream_id,
           request,
           state.handler,
+          state.options.websocket_limits,
         )
       let stream =
         Stream(

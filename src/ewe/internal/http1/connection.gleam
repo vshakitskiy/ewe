@@ -6,6 +6,7 @@ import websocks
 
 pub type Options {
   Options(
+    websocket_limits: websocks.Limits,
     max_request_line_bytes: Int,
     max_header_line_bytes: Int,
     max_headers: Int,
@@ -19,6 +20,7 @@ pub type Options {
 
 pub fn default_options() -> Options {
   Options(
+    websocket_limits: websocks.default_limits,
     max_request_line_bytes: 8192,
     max_header_line_bytes: 8192,
     max_headers: 100,

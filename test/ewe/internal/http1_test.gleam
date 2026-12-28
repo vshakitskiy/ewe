@@ -284,13 +284,57 @@ pub fn websocket_upgrade_requires_http11_and_one_valid_key_test() -> Nil {
 
 pub fn websocket_upgrade_without_a_request_body_returns_101_test() -> Nil {
   let port = serve(body_handler)
+  let socket = upgrade_websocket(port)
+  shutdown_write(socket)
+}
+
+fn upgrade_websocket(port: Int) -> socket.Socket {
   let assert Ok(socket) = socket.connect(port)
   let assert Ok(Nil) =
     socket.send(socket, <<
       "GET /upgrade HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
     >>)
-  read_prefix(socket, <<"HTTP/1.1 101 Switching Protocols\r\n">>, <<>>)
-  shutdown_write(socket)
+  let head = read_upgrade_response(socket, <<>>)
+  assert string.starts_with(head, "HTTP/1.1 101 Switching Protocols\r\n")
+  socket
+}
+
+fn read_upgrade_response(socket: socket.Socket, acc: BitArray) -> String {
+  let assert Ok(data) = socket.receive_bytes(socket, 2000)
+  let buffer = bit_array.append(acc, data)
+  let assert Ok(head) = bit_array.to_string(buffer)
+  case string.ends_with(head, "\r\n\r\n") {
+    True -> head
+    False -> read_upgrade_response(socket, buffer)
+  }
+}
+
+pub fn websocket_limits_close_oversized_frames_and_messages_test() -> Nil {
+  let options =
+    ewe.Http1Options(
+      ..ewe.default_http1_options(),
+      max_websocket_frame_size: 2,
+      max_websocket_message_size: 3,
+    )
+  let assert Ok(actor.Started(data: ewe.TcpSocketAddress(port:, ..), ..)) =
+    ewe.new(body_handler)
+    |> ewe.with_http1(options)
+    |> ewe.listening_random
+    |> ewe.quiet
+    |> ewe.start
+
+  list.each(
+    [
+      <<0x81, 0x83, 0:32, "abc">>,
+      <<0x01, 0x82, 0:32, "ab", 0x80, 0x82, 0:32, "cd">>,
+    ],
+    fn(data) {
+      let client = upgrade_websocket(port)
+      let assert Ok(Nil) = socket.send(client, data)
+      read_prefix(client, <<0x88, 2, 1009:16>>, <<>>)
+      socket.close(client)
+    },
+  )
 }
 
 pub fn successful_connect_requires_tunnel_support_test() -> Nil {

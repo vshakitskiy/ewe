@@ -399,6 +399,11 @@ pub type Http1Options {
     auto_drain_limit: Int,
     /// How many bytes are read at a time while an unread body is discarded.
     auto_drain_chunk_bytes: Int,
+    /// Maximum incoming WebSocket frame payload in bytes. Defaults to 16 MiB.
+    max_websocket_frame_size: Int,
+    /// Maximum bytes accumulated across WebSocket fragments or produced by
+    /// decompression. Defaults to 64 MiB.
+    max_websocket_message_size: Int,
   )
 }
 
@@ -414,6 +419,8 @@ pub fn default_http1_options() -> Http1Options {
     body_read_timeout: defaults.body_read_timeout_ms,
     auto_drain_limit: defaults.auto_drain_limit_bytes,
     auto_drain_chunk_bytes: defaults.auto_drain_chunk_bytes,
+    max_websocket_frame_size: defaults.websocket_limits.max_frame_size,
+    max_websocket_message_size: defaults.websocket_limits.max_message_size,
   )
 }
 
@@ -475,6 +482,23 @@ fn limit_to_string(limit: option.Option(Int)) -> String {
   }
 }
 
+fn websocket_limits(frame_size: Int, message_size: Int) -> websocks.Limits {
+  websocks.Limits(
+    max_frame_size: at_least(
+      frame_size,
+      1,
+      websocks.default_limits.max_frame_size,
+      "max_websocket_frame_size",
+    ),
+    max_message_size: at_least(
+      message_size,
+      1,
+      websocks.default_limits.max_message_size,
+      "max_websocket_message_size",
+    ),
+  )
+}
+
 fn to_internal_http1_options(
   options: Http1Options,
 ) -> http1_connection.Options {
@@ -528,6 +552,10 @@ fn to_internal_http1_options(
       1,
       defaults.auto_drain_chunk_bytes,
       "auto_drain_chunk_bytes",
+    ),
+    websocket_limits: websocket_limits(
+      options.max_websocket_frame_size,
+      options.max_websocket_message_size,
     ),
   )
 }
@@ -594,6 +622,11 @@ pub type Http2Options {
     /// How many bytes a streamed body, SSE or WebSocket may have queued. Past
     /// this limit, each write waits until the queue drains.
     send_buffer_limit: Int,
+    /// Maximum incoming WebSocket frame payload in bytes. Defaults to 16 MiB.
+    max_websocket_frame_size: Int,
+    /// Maximum bytes accumulated across WebSocket fragments or produced by
+    /// decompression. Defaults to 64 MiB.
+    max_websocket_message_size: Int,
   )
 }
 
@@ -618,6 +651,8 @@ pub fn default_http2_options() -> Http2Options {
     body_read_timeout: defaults.body_read_timeout_ms,
     websocket: defaults.websocket,
     send_buffer_limit: defaults.write_ack_threshold_bytes,
+    max_websocket_frame_size: defaults.websocket_limits.max_frame_size,
+    max_websocket_message_size: defaults.websocket_limits.max_message_size,
   )
 }
 
@@ -739,6 +774,10 @@ fn to_internal_http2_options(
       1,
       defaults.body_read_timeout_ms,
       "body_read_timeout",
+    ),
+    websocket_limits: websocket_limits(
+      options.max_websocket_frame_size,
+      options.max_websocket_message_size,
     ),
   )
 }
@@ -1226,7 +1265,7 @@ fn from_internal_body_error(error: body.BodyError) -> BodyError {
 
 /// Read the entire request body into memory up to the given limit in bytes.
 ///
-/// Trailer fields are appended after the original headers in the returned 
+/// Trailer fields are appended after the original headers in the returned
 /// request.
 ///
 /// Use `read_body_chunk` instead if the body may be too large to hold in memory.
