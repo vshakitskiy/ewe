@@ -6,6 +6,8 @@ import gleam/option
 import gleam/result
 import tup/socket
 
+// Preparing file responses ----------------------------------------------------
+
 pub type FileError {
   NotFound
   IsDirectory
@@ -35,6 +37,7 @@ pub fn prepare(
 
         Error(error) -> {
           close(descriptor)
+
           Error(error)
         }
       }
@@ -42,11 +45,8 @@ pub fn prepare(
 
     connection.Http2(_connection) -> {
       use file_size <- result.try(stat(path))
-      use #(offset, length) <- result.map(resolve_file_range(
-        file_size,
-        offset,
-        limit,
-      ))
+      let file_range = resolve_file_range(file_size, offset, limit)
+      use #(offset, length) <- result.map(file_range)
 
       connection.PendingFile(path:, offset:, length:)
     }
@@ -75,12 +75,7 @@ fn resolve_file_range(
   }
 }
 
-pub fn release(file: connection.File) -> Nil {
-  case file {
-    connection.OpenFile(descriptor:, ..) -> close(descriptor)
-    connection.PendingFile(..) -> Nil
-  }
-}
+// Releasing file responses ----------------------------------------------------
 
 pub fn release_body(body: connection.Body) -> Nil {
   case body {
@@ -93,6 +88,15 @@ pub fn release_body(body: connection.Body) -> Nil {
     | connection.Websocket(..) -> Nil
   }
 }
+
+pub fn release(file: connection.File) -> Nil {
+  case file {
+    connection.OpenFile(descriptor:, ..) -> close(descriptor)
+    connection.PendingFile(..) -> Nil
+  }
+}
+
+// Sending file ranges ---------------------------------------------------------
 
 pub fn send_and_close(
   transport: socket.Transport,
@@ -119,17 +123,21 @@ pub fn send_range(
   offset: Int,
   length: Int,
 ) -> Result(Nil, socket.SocketError) {
-  case length {
-    0 -> Ok(Nil)
-
-    _length ->
-      case transport {
-        socket.Tcp -> sendfile_range(descriptor, socket, offset, length)
-        socket.Ssl ->
-          send_tls_range(transport, socket, descriptor, offset, length)
-      }
+  case length, transport {
+    0, _transport -> Ok(Nil)
+    _length, socket.Tcp -> sendfile_range(descriptor, socket, offset, length)
+    _length, socket.Ssl ->
+      send_tls_range(transport, socket, descriptor, offset, length)
   }
 }
+
+@external(erlang, "ewe_ffi", "sendfile")
+fn sendfile_range(
+  descriptor: connection.FileDescriptor,
+  socket: socket.Socket,
+  offset: Int,
+  length: Int,
+) -> Result(Nil, socket.SocketError)
 
 const tls_read_chunk_bytes = 65_536
 
@@ -169,6 +177,17 @@ fn send_tls_range(
   }
 }
 
+// File operations -------------------------------------------------------------
+
+@external(erlang, "ewe_ffi", "file_open")
+pub fn open(path: String) -> Result(connection.FileDescriptor, FileError)
+
+@external(erlang, "ewe_ffi", "file_stat")
+fn stat(path: String) -> Result(Int, FileError)
+
+@external(erlang, "ewe_ffi", "file_size")
+fn size(descriptor: connection.FileDescriptor) -> Result(Int, FileError)
+
 @external(erlang, "ewe_ffi", "file_read")
 pub fn read(
   descriptor: connection.FileDescriptor,
@@ -182,23 +201,6 @@ pub fn read_range(
   offset: Int,
   length: Int,
 ) -> Result(BitArray, FileError)
-
-@external(erlang, "ewe_ffi", "file_stat")
-fn stat(path: String) -> Result(Int, FileError)
-
-@external(erlang, "ewe_ffi", "sendfile")
-fn sendfile_range(
-  descriptor: connection.FileDescriptor,
-  socket: socket.Socket,
-  offset: Int,
-  length: Int,
-) -> Result(Nil, socket.SocketError)
-
-@external(erlang, "ewe_ffi", "file_open")
-pub fn open(path: String) -> Result(connection.FileDescriptor, FileError)
-
-@external(erlang, "ewe_ffi", "file_size")
-fn size(descriptor: connection.FileDescriptor) -> Result(Int, FileError)
 
 @external(erlang, "ewe_ffi", "file_close")
 pub fn close(descriptor: connection.FileDescriptor) -> Nil

@@ -6,6 +6,8 @@ import gleam/bytes_tree
 import gleam/int
 import gleam/result
 
+// Queued output ---------------------------------------------------------------
+
 pub opaque type Outbox {
   Outbox(
     items: queue.Queue(Piece),
@@ -18,8 +20,6 @@ pub type Piece {
   Bytes(bytes: bytes_tree.BytesTree, size: Int)
   File(descriptor: connection.FileDescriptor, offset: Int, length: Int)
 }
-
-const file_read_chunk_bytes = 65_536
 
 pub fn new() -> Outbox {
   Outbox(items: queue.new(), queued_bytes: 0, response_end: http2.MoreData)
@@ -60,6 +60,10 @@ pub fn is_input_ended(outbox: Outbox) -> Bool {
   outbox.response_end != http2.MoreData
 }
 
+// Taking data for a frame -----------------------------------------------------
+
+const file_read_chunk_bytes = 65_536
+
 pub fn take(
   outbox: Outbox,
   limit: Int,
@@ -74,12 +78,14 @@ pub fn take(
       let taken = int.min(length, limit)
       let items =
         requeue_file_remainder(items, descriptor, offset, taken, length)
+
       Ok(account_for_taken_piece(outbox, File(descriptor, offset, taken), items))
     }
 
     Ok(#(File(descriptor:, offset:, length:), items)) -> {
       let size = int.min(length, file_read_chunk_bytes)
       use bits <- result.try(read(descriptor, offset, size))
+
       let items =
         requeue_file_remainder(items, descriptor, offset, size, length)
 
@@ -90,6 +96,7 @@ pub fn take(
     Ok(#(Bytes(bytes:, size:), items)) -> {
       let #(bytes, size, items) =
         coalesce_byte_pieces(bytes_tree.new(), 0, bytes, size, items, limit)
+
       Ok(account_for_taken_piece(outbox, Bytes(bytes, size), items))
     }
   }
@@ -106,22 +113,6 @@ fn requeue_file_remainder(
     0 -> items
     left -> queue.push_front(items, File(descriptor, offset + taken, left))
   }
-}
-
-fn account_for_taken_piece(
-  outbox: Outbox,
-  taken: Piece,
-  items: queue.Queue(Piece),
-) -> #(Piece, http2.ResponseEnd, Outbox) {
-  let queued_bytes = outbox.queued_bytes - piece_size(taken)
-  #(
-    taken,
-    case queued_bytes {
-      0 -> outbox.response_end
-      _remaining -> http2.MoreData
-    },
-    Outbox(..outbox, items:, queued_bytes:),
-  )
 }
 
 fn coalesce_byte_pieces(
@@ -154,6 +145,20 @@ fn coalesce_byte_pieces(
       #(bytes_tree.append(acc, head), limit, queue.push_front(items, rest))
     }
   }
+}
+
+fn account_for_taken_piece(
+  outbox: Outbox,
+  taken: Piece,
+  items: queue.Queue(Piece),
+) -> #(Piece, http2.ResponseEnd, Outbox) {
+  let queued_bytes = outbox.queued_bytes - piece_size(taken)
+  let response_end = case queued_bytes {
+    0 -> outbox.response_end
+    _remaining -> http2.MoreData
+  }
+
+  #(taken, response_end, Outbox(..outbox, items:, queued_bytes:))
 }
 
 pub fn piece_size(piece: Piece) -> Int {

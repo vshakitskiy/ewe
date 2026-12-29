@@ -8,16 +8,7 @@ import gleam/erlang/process
 import gleam/option
 import gleam/result
 
-type Session(user_state, user_message) {
-  Session(
-    stream: http2.SseStream,
-    handler: fn(connection.SseConnection, user_state, user_message) ->
-      connection.Next(user_state, user_message),
-    on_close: fn(user_state) -> Nil,
-    selector: process.Selector(Event(user_message)),
-    state: user_state,
-  )
-}
+// Session handling ------------------------------------------------------------
 
 pub fn run(
   stream: http2.SseStream,
@@ -45,6 +36,17 @@ type Event(user_message) {
   Exited(connection.Exit)
 }
 
+type Session(user_state, user_message) {
+  Session(
+    stream: http2.SseStream,
+    handler: fn(connection.SseConnection, user_state, user_message) ->
+      connection.Next(user_state, user_message),
+    on_close: fn(user_state) -> Nil,
+    selector: process.Selector(Event(user_message)),
+    state: user_state,
+  )
+}
+
 fn selector(
   stream: http2.SseStream,
   messages: process.Selector(user_message),
@@ -61,6 +63,7 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
     Exited(connection.LinkedProcessExitedNormally) -> loop(session)
     Exited(connection.LinkedProcessFailed(reason)) ->
       cleanup_session(session, connection.StoppedAbnormal(reason))
+
     LifecycleSignal(http2.Draining) -> finish_stream(session)
 
     UserMessage(message) -> {
@@ -88,6 +91,8 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
   }
 }
 
+// Session shutdown ------------------------------------------------------------
+
 fn finish_stream(
   session: Session(user_state, user_message),
 ) -> connection.Outcome {
@@ -106,6 +111,8 @@ fn cleanup_session(
 
   outcome
 }
+
+// Sending events --------------------------------------------------------------
 
 pub fn send(
   stream: http2.SseStream,

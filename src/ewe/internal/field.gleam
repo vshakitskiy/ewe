@@ -1,12 +1,12 @@
 import gleam/list
 import gleam/result
 
-pub fn has_token(value: BitArray, token: BitArray) -> Bool {
-  value == token
-  || {
-    let tokens = split_comma(value) |> list.map(trim_ows)
+// Field values ----------------------------------------------------------------
 
-    list.contains(tokens, token)
+pub fn has_token(value: BitArray, token: BitArray) -> Bool {
+  case value == token {
+    True -> True
+    False -> split_comma(value) |> list.map(trim_ows) |> list.contains(token)
   }
 }
 
@@ -16,11 +16,10 @@ pub fn split_comma(value: BitArray) -> List(BitArray)
 @external(erlang, "ewe_ffi", "trim_whitespace")
 pub fn trim_ows(bits: BitArray) -> BitArray
 
-@external(erlang, "ewe_ffi", "find_unsafe_header_byte")
-pub fn find_forbidden_response_byte(value: String) -> Result(Int, Nil)
-
 @external(erlang, "ewe_ffi", "lowercase_ascii")
 pub fn lowercase_ascii(bits: BitArray) -> BitArray
+
+// Expectations ----------------------------------------------------------------
 
 pub fn has_continue_expectation(value: BitArray) -> Bool {
   scan_expectations(lowercase_ascii(value))
@@ -51,16 +50,18 @@ fn next_expectation(value: BitArray, quoted: Bool) -> Bool {
   }
 }
 
+// Response trailers -----------------------------------------------------------
+
 pub fn response_trailers(
   trailers: List(#(String, String)),
 ) -> Result(List(#(String, String)), Nil) {
   use fields <- result.map(
     list.try_fold(trailers, [], fn(fields, trailer) {
       let #(name, value) = trailer
-      case
-        find_forbidden_response_byte(name),
-        find_forbidden_response_byte(value)
-      {
+
+      let forbidden_name = find_forbidden_response_byte(name)
+      let forbidden_value = find_forbidden_response_byte(value)
+      case forbidden_name, forbidden_value {
         Error(Nil), Error(Nil) ->
           case lowercase_ascii(<<name:utf8>>) {
             <<":", _pseudo:bits>>
@@ -80,5 +81,9 @@ pub fn response_trailers(
       }
     }),
   )
+
   list.reverse(fields)
 }
+
+@external(erlang, "ewe_ffi", "find_unsafe_header_byte")
+pub fn find_forbidden_response_byte(value: String) -> Result(Int, Nil)

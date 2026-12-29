@@ -5,6 +5,24 @@ import gleam/erlang/process
 import gleam/option
 import websocks
 
+// Compression negotiation -----------------------------------------------------
+
+pub fn compression(
+  extensions: option.Option(String),
+) -> option.Option(websocks.CompressionExtensions) {
+  case extensions {
+    option.Some(header) ->
+      case websocks.has_deflate(header) {
+        True -> option.Some(websocks.get_compression_extensions(header))
+        False -> option.None
+      }
+
+    option.None -> option.None
+  }
+}
+
+// Session setup ---------------------------------------------------------------
+
 pub type Message(user_message) {
   TextMessage(text: String)
   BinaryMessage(data: BitArray)
@@ -30,21 +48,6 @@ pub type Event(user_message) {
   Failed(reason: String)
 }
 
-type Session(transport_event, user_state, user_message) {
-  Session(
-    transport: SessionTransport(transport_event, user_message),
-    handler: fn(
-      connection.WebsocketConnection,
-      user_state,
-      Message(user_message),
-    ) -> connection.Next(user_state, user_message),
-    on_close: fn(user_state) -> Nil,
-    context: websocks.Context,
-    selector: process.Selector(transport_event),
-    state: user_state,
-  )
-}
-
 pub fn run(
   transport: SessionTransport(transport_event, user_message),
   context: websocks.Context,
@@ -58,9 +61,11 @@ pub fn run(
     use <- rescue.run
     on_init(transport.handle(context), process.new_selector())
   }
+
   case initialized {
     Error(reason) -> {
       websocks.close_context(context)
+
       connection.StoppedAbnormal(reason)
     }
     Ok(#(state, messages)) ->
@@ -74,6 +79,23 @@ pub fn run(
       )
       |> loop
   }
+}
+
+// Incoming frames and messages ------------------------------------------------
+
+type Session(transport_event, user_state, user_message) {
+  Session(
+    transport: SessionTransport(transport_event, user_message),
+    handler: fn(
+      connection.WebsocketConnection,
+      user_state,
+      Message(user_message),
+    ) -> connection.Next(user_state, user_message),
+    on_close: fn(user_state) -> Nil,
+    context: websocks.Context,
+    selector: process.Selector(transport_event),
+    state: user_state,
+  )
 }
 
 fn loop(
@@ -138,10 +160,8 @@ fn decode_buffered_frames(
         websocks.Control(websocks.Close(reason)) -> close(session, reason)
 
         websocks.Text(payload) -> {
-          use session <- dispatch_message(
-            session,
-            TextMessage(unsafe_to_string(payload)),
-          )
+          let message = TextMessage(unsafe_to_string(payload))
+          use session <- dispatch_message(session, message)
           decode_buffered_frames(session, end_of_input)
         }
 
@@ -153,6 +173,9 @@ fn decode_buffered_frames(
     }
   }
 }
+
+@external(erlang, "ewe_ffi", "identity")
+fn unsafe_to_string(payload: BitArray) -> String
 
 fn dispatch_message(
   session: Session(transport_event, user_state, user_message),
@@ -180,6 +203,29 @@ fn dispatch_message(
       next(Session(..session, state:, selector:))
     }
   }
+}
+
+// Session shutdown ------------------------------------------------------------
+
+fn close_reason(error: websocks.ProcessError) -> websocks.CloseReason {
+  let code = case error {
+    websocks.ResolveFailed(websocks.NotUtf8)
+    | websocks.ResolveFailed(websocks.DecompressionFailed) ->
+      websocks.InvalidPayloadData
+
+    websocks.ResolveFailed(websocks.MessageTooLarge(..))
+    | websocks.DecodeFailed(websocks.FrameTooLarge(..)) ->
+      websocks.MessageTooBig
+
+    websocks.ResolveFailed(websocks.OrphanedContinuation)
+    | websocks.ResolveFailed(websocks.FragmentationInterrupted)
+    | websocks.ResolveFailed(websocks.ConcurrentFragmentation)
+    | websocks.DecodeFailed(websocks.InvalidFrame)
+    | websocks.DecodeFailed(websocks.NotEnoughData(_data)) ->
+      websocks.ProtocolError
+  }
+
+  websocks.CloseReason(code, "")
 }
 
 fn close(
@@ -210,29 +256,11 @@ fn cleanup_session(
   }
 
   websocks.close_context(session.context)
+
   outcome
 }
 
-fn close_reason(error: websocks.ProcessError) -> websocks.CloseReason {
-  let code = case error {
-    websocks.ResolveFailed(websocks.NotUtf8)
-    | websocks.ResolveFailed(websocks.DecompressionFailed) ->
-      websocks.InvalidPayloadData
-
-    websocks.ResolveFailed(websocks.MessageTooLarge(..))
-    | websocks.DecodeFailed(websocks.FrameTooLarge(..)) ->
-      websocks.MessageTooBig
-
-    websocks.ResolveFailed(websocks.OrphanedContinuation)
-    | websocks.ResolveFailed(websocks.FragmentationInterrupted)
-    | websocks.ResolveFailed(websocks.ConcurrentFragmentation)
-    | websocks.DecodeFailed(websocks.InvalidFrame)
-    | websocks.DecodeFailed(websocks.NotEnoughData(_data)) ->
-      websocks.ProtocolError
-  }
-
-  websocks.CloseReason(code, "")
-}
+// Outgoing frames -------------------------------------------------------------
 
 pub fn text_frame(context: websocks.Context, text: String) -> BitArray {
   websocks.encode_text_frame(
@@ -249,20 +277,3 @@ pub fn binary_frame(context: websocks.Context, data: BitArray) -> BitArray {
 pub fn close_frame(reason: websocks.CloseReason) -> BitArray {
   websocks.encode_close_frame(reason:, masking: option.None)
 }
-
-pub fn compression(
-  extensions: option.Option(String),
-) -> option.Option(websocks.CompressionExtensions) {
-  case extensions {
-    option.Some(header) ->
-      case websocks.has_deflate(header) {
-        True -> option.Some(websocks.get_compression_extensions(header))
-        False -> option.None
-      }
-
-    option.None -> option.None
-  }
-}
-
-@external(erlang, "ewe_ffi", "identity")
-fn unsafe_to_string(payload: BitArray) -> String

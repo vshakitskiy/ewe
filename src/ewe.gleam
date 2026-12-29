@@ -1594,7 +1594,7 @@ pub fn finish_response(writer: ResponseWriter) -> Result(Nil, SendError) {
 
 /// Finish a streamed response with trailer fields after the last body bytes.
 ///
-/// Supply lowercase field names. Ewe also skips reserved fields and omits
+/// Provide lowercase field names. Ewe also skips reserved fields and omits
 /// trailers on HTTP/1.0.
 ///
 /// ```gleam

@@ -11,6 +11,8 @@ import logging
 import tup
 import tup/socket
 
+// Connection handling ---------------------------------------------------------
+
 pub type State {
   Detecting(Detection)
   Http1(http1.State)
@@ -47,28 +49,35 @@ pub fn on_init(
     let connection_messages = process.new_subject()
     let idle_deadline_ms =
       connection.monotonic_ms() + http1_options.idle_timeout_ms
+
     let idle_timer =
-      connection.start_idle_timer(
+      process.send_after(
         connection_messages,
         http1_options.idle_timeout_ms,
-        idle_deadline_ms,
+        connection.IdleTimeout(idle_deadline_ms),
       )
-    let detecting = fn(allowed_protocols) {
-      Detecting(Detection(
-        allowed_protocols:,
-        buffer: <<>>,
-        idle_timer:,
-        idle_deadline_ms:,
-        connection_messages:,
-        handler:,
-        http1_options:,
-        http2_options:,
-      ))
-    }
-    let #(transport, socket) = tup.socket(connection)
 
-    let state = case transport, socket.negotiated_protocol(transport, socket) {
-      socket.Ssl, Ok(<<"h2">>) -> detecting(OnlyHttp2)
+    let #(transport, socket) = tup.socket(connection)
+    let protocol = socket.negotiated_protocol(transport, socket)
+
+    let state = case transport, protocol {
+      socket.Tcp, _protocol | socket.Ssl, Ok(<<"h2">>) -> {
+        let allowed_protocols = case transport {
+          socket.Tcp -> Http1OrHttp2
+          socket.Ssl -> OnlyHttp2
+        }
+
+        Detecting(Detection(
+          allowed_protocols:,
+          buffer: <<>>,
+          idle_timer:,
+          idle_deadline_ms:,
+          connection_messages:,
+          handler:,
+          http1_options:,
+          http2_options:,
+        ))
+      }
 
       socket.Ssl, _protocol ->
         Http1(http1.State(
@@ -80,8 +89,6 @@ pub fn on_init(
           options: http1_options,
           date_cache: option.None,
         ))
-
-      socket.Tcp, _protocol -> detecting(Http1OrHttp2)
     }
 
     #(state, process.select(selector, connection_messages))
@@ -108,6 +115,7 @@ pub fn handle_message(
     Http2(state), message ->
       http2.handle_message(state, message, connection)
       |> from_http2
+
     Detecting(..), tup.User(connection.IdleTimeout(_deadline)) -> stop_idle()
 
     Http1(current), tup.User(connection.IdleTimeout(deadline))
@@ -121,17 +129,19 @@ pub fn handle_message(
   }
 }
 
-fn stop_idle() -> tup.Next(State, connection.ConnectionMessage) {
-  logging.log(logging.Debug, "Connection idled for too long!")
-  tup.stop()
-}
-
 pub fn on_close(state: State) -> Nil {
   case state {
     Http2(state) -> http2.stop_workers(state)
     Detecting(..) | Http1(..) -> Nil
   }
 }
+
+fn stop_idle() -> tup.Next(State, connection.ConnectionMessage) {
+  logging.log(logging.Debug, "Connection idled for too long!")
+  tup.stop()
+}
+
+// Protocol detection ----------------------------------------------------------
 
 fn detect_protocol(
   detection: Detection,
@@ -144,6 +154,7 @@ fn detect_protocol(
   case detection.allowed_protocols, preface {
     _allowed_protocols, Http2Preface(remaining:) -> {
       let _cancelled = process.cancel_timer(detection.idle_timer)
+
       start_http2(connection, detection, remaining)
     }
 
@@ -168,10 +179,38 @@ fn detect_protocol(
         logging.Debug,
         "Closed a connection with an invalid HTTP/2 preface",
       )
+
       tup.stop()
     }
   }
 }
+
+pub type PrefaceDetection {
+  NeedMoreData
+  Http2Preface(remaining: BitArray)
+  InvalidHttp2Preface
+  NotHttp2
+}
+
+const client_preface = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>
+
+pub fn detect_http2_preface(buffer: BitArray) -> PrefaceDetection {
+  case buffer {
+    <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", remaining:bits>> ->
+      Http2Preface(remaining:)
+
+    _buffer ->
+      case bit_array.starts_with(client_preface, buffer), buffer {
+        True, _buffer -> NeedMoreData
+        False, <<"PRI * HTTP/2.0\r\n", _rest:bits>> -> InvalidHttp2Preface
+        False, _buffer -> NotHttp2
+      }
+  }
+}
+
+// HTTP/2 startup --------------------------------------------------------------
+
+const http2_active_count = 32
 
 fn start_http2(
   connection: tup.Connection,
@@ -207,6 +246,8 @@ fn start_http2(
   |> tup.with_active_state(tup.Count(http2_active_count))
 }
 
+// Connection callback results -------------------------------------------------
+
 fn from_http1(
   next: http1.Next,
 ) -> tup.Next(State, connection.ConnectionMessage) {
@@ -223,30 +264,5 @@ fn from_http2(
   case next {
     http2.Continue(state) -> tup.continue(Http2(state))
     http2.Close(state) -> tup.stop_with_state(Http2(state))
-  }
-}
-
-const http2_active_count = 32
-
-pub type PrefaceDetection {
-  NeedMoreData
-  Http2Preface(remaining: BitArray)
-  InvalidHttp2Preface
-  NotHttp2
-}
-
-const client_preface = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>
-
-pub fn detect_http2_preface(buffer: BitArray) -> PrefaceDetection {
-  case buffer {
-    <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", remaining:bits>> ->
-      Http2Preface(remaining:)
-
-    _buffer ->
-      case bit_array.starts_with(client_preface, buffer), buffer {
-        True, _buffer -> NeedMoreData
-        False, <<"PRI * HTTP/2.0\r\n", _rest:bits>> -> InvalidHttp2Preface
-        False, _buffer -> NotHttp2
-      }
   }
 }

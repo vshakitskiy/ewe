@@ -7,6 +7,8 @@ import gleam/list
 import gleam/result
 import gleam/string
 
+// Response planning -----------------------------------------------------------
+
 pub type ContentLengthPolicy {
   SetLength(Int)
   PreserveLength
@@ -44,6 +46,8 @@ pub fn head_length(body: connection.Body) -> ContentLengthPolicy {
   }
 }
 
+// Response fields -------------------------------------------------------------
+
 pub fn event_stream_headers(
   headers: List(#(String, String)),
 ) -> List(#(String, String)) {
@@ -78,9 +82,12 @@ pub fn response_fields(
     True -> OmitLength
     False -> content_length
   }
+
   use fields <- result.map(
     list.try_fold(headers, [], fn(fields, header) {
-      case header.0, content_length {
+      let #(name, value) = header
+
+      case name, content_length {
         ":" <> _name, _length
         | "connection", _length
         | "keep-alive", _length
@@ -93,13 +100,13 @@ pub fn response_fields(
         | "content-length", OmitLength
         -> Ok(fields)
 
-        name, _length -> {
+        _name, _length -> {
           let name_check = field.find_forbidden_response_byte(name)
-          let value_check = field.find_forbidden_response_byte(header.1)
+          let value_check = field.find_forbidden_response_byte(value)
 
           case name_check, value_check {
             Error(Nil), Error(Nil) ->
-              Ok([response_field(name, header.1), ..fields])
+              Ok([response_field(name, value), ..fields])
             _name, _value -> Error(UnsafeHeader(name))
           }
         }

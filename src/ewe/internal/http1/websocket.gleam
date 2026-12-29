@@ -11,6 +11,8 @@ import gleam/result
 import tup/socket
 import websocks
 
+// Opening handshake -----------------------------------------------------------
+
 pub type HandshakeError {
   MethodNotGet
   MissingUpgradeIntent
@@ -82,6 +84,8 @@ fn validate_key(key: String) -> Result(Nil, HandshakeError) {
   }
 }
 
+// Session transport -----------------------------------------------------------
+
 pub fn run(
   conn: http1_connection.WebsocketConnection,
   on_init: fn(connection.WebsocketConnection, process.Selector(user_message)) ->
@@ -105,6 +109,7 @@ pub fn run(
 
     Error(reason) -> {
       websocks.close_context(conn.context)
+
       connection.StoppedAbnormal(socket.describe_error(reason))
     }
   }
@@ -113,9 +118,7 @@ pub fn run(
 fn socket_transport(
   conn: http1_connection.WebsocketConnection,
 ) -> websocket.SessionTransport(session.Message(user_message), user_message) {
-  let send = fn(frame) {
-    write(conn, frame) |> result.map_error(socket.describe_error)
-  }
+  let send = send_session_frame(conn, _)
 
   websocket.SessionTransport(
     handle: fn(context) {
@@ -124,10 +127,17 @@ fn socket_transport(
       )
     },
     selector: session.selector(conn.transport, _),
-    receive: fn(selector) { receive_socket_event(conn, selector) },
+    receive: receive_socket_event(conn, _),
     send:,
     finish: send,
   )
+}
+
+fn send_session_frame(
+  conn: http1_connection.WebsocketConnection,
+  frame: BitArray,
+) -> Result(Nil, String) {
+  write(conn, frame) |> result.map_error(socket.describe_error)
 }
 
 fn receive_socket_event(
@@ -142,6 +152,8 @@ fn receive_socket_event(
     session.Failed(reason) -> websocket.Failed(reason)
   }
 }
+
+// Sending frames --------------------------------------------------------------
 
 pub fn send_text_frame(
   conn: http1_connection.WebsocketConnection,

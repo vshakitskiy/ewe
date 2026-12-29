@@ -5,6 +5,8 @@ import gleam/dynamic
 import gleam/erlang/process
 import gleam/int
 
+// Worker registration ---------------------------------------------------------
+
 pub opaque type Children {
   Children(by_pid: dict.Dict(process.Pid, Child))
 }
@@ -14,8 +16,6 @@ type Child {
   Stopping(stream_id: Int, timer: process.Timer)
 }
 
-const worker_grace_ms = 5000
-
 pub fn new() -> Children {
   Children(dict.new())
 }
@@ -23,6 +23,16 @@ pub fn new() -> Children {
 pub fn count(children: Children) -> Int {
   dict.size(children.by_pid)
 }
+
+pub fn register(
+  children: Children,
+  pid: process.Pid,
+  stream_id: Int,
+) -> Children {
+  Children(dict.insert(children.by_pid, pid, Running(stream_id)))
+}
+
+// Supervisor queries ----------------------------------------------------------
 
 pub fn handle_supervisor_call(
   children: Children,
@@ -39,13 +49,9 @@ fn reply_to_supervisor_call(
   workers: fn() -> List(process.Pid),
 ) -> Nil
 
-pub fn register(
-  children: Children,
-  pid: process.Pid,
-  stream_id: Int,
-) -> Children {
-  Children(dict.insert(children.by_pid, pid, Running(stream_id)))
-}
+// Stream resets and worker exits ----------------------------------------------
+
+const worker_grace_ms = 5000
 
 pub fn reset(
   children: Children,
@@ -55,12 +61,15 @@ pub fn reset(
   case dict.get(children.by_pid, pid) {
     Ok(Running(stream_id)) -> {
       process.send_abnormal_exit(pid, http2.EweStreamReset)
+
       let timer =
         process.send_after(
           messages,
           worker_grace_ms,
           connection.Http2KillWorker(pid, stream_id),
         )
+
+      // A reset worker still counts toward the limit until it exits.
       Children(dict.insert(children.by_pid, pid, Stopping(stream_id, timer)))
     }
 
@@ -93,10 +102,13 @@ pub fn exited(
           Nil
         }
       }
+
       Ok(#(Children(dict.delete(children.by_pid, pid)), child.stream_id))
     }
   }
 }
+
+// Connection shutdown ---------------------------------------------------------
 
 type ShutdownEvent {
   Exited(process.Pid)
@@ -110,12 +122,14 @@ pub fn terminate(
 ) -> Nil {
   let deadline = int.min(deadline, connection.monotonic_ms() + worker_grace_ms)
   let selector = process.new_selector() |> process.select_map(messages, Message)
+
   let selector = {
     use selector, pid, _child <- dict.fold(children.by_pid, selector)
     let monitor = process.monitor(pid)
     process.send_abnormal_exit(pid, http2.EweConnectionClosed)
     process.select_specific_monitor(selector, monitor, fn(_down) { Exited(pid) })
   }
+
   await_exit(children, selector, deadline)
 }
 
@@ -125,6 +139,7 @@ fn await_exit(
   deadline: Int,
 ) -> Nil {
   let remaining = deadline - connection.monotonic_ms()
+
   case count(children), remaining {
     0, _remaining -> Nil
     _count, remaining if remaining <= 0 -> kill_remaining(children)

@@ -16,6 +16,8 @@ import gleam/string
 import tup/socket
 import websocks
 
+// Encoding errors -------------------------------------------------------------
+
 pub type EncodeError {
   UnsafeHeader(name: String)
   InvalidStatus(status: Int)
@@ -34,9 +36,7 @@ pub fn error_to_string(error: EncodeError) -> String {
   }
 }
 
-type EncodeState {
-  EncodeState(header_lines: bytes_tree.BytesTree, keep_alive: http1.KeepAlive)
-}
+// Response encoding -----------------------------------------------------------
 
 pub opaque type CachedDate {
   CachedDate(date_stamp: Int, line: BitArray)
@@ -80,18 +80,21 @@ pub fn encode_response(
     response.headers,
     reserved(response.body),
   ))
+
   let #(date_line, date_cache) = refresh_date(date_cache)
   let state =
     EncodeState(
       ..state,
       header_lines: bytes_tree.append(state.header_lines, date_line),
     )
+
   let keep_alive = http1.and_keep_alive(keep_alive, state.keep_alive)
   let status = response.status
 
   let encoded = case response.body, status {
     body, 205 -> {
       file.release_body(body)
+
       with_content_length(state, status, keep_alive, 0, NoBody)
     }
 
@@ -135,14 +138,8 @@ fn validate_status(
   }
 }
 
-fn bodyless(
-  state: EncodeState,
-  status: Int,
-  keep_alive: http1.KeepAlive,
-  body: connection.Body,
-) -> Encoded {
-  file.release_body(body)
-  Encoded(build_head(state, status, keep_alive, <<>>), keep_alive, NoBody)
+type EncodeState {
+  EncodeState(header_lines: bytes_tree.BytesTree, keep_alive: http1.KeepAlive)
 }
 
 fn encode_body(
@@ -214,6 +211,16 @@ fn drop_body(encoded: Encoded) -> Encoded {
   Encoded(..encoded, body_plan: NoBody)
 }
 
+fn bodyless(
+  state: EncodeState,
+  status: Int,
+  keep_alive: http1.KeepAlive,
+  body: connection.Body,
+) -> Encoded {
+  file.release_body(body)
+  Encoded(build_head(state, status, keep_alive, <<>>), keep_alive, NoBody)
+}
+
 fn with_content_length(
   state: EncodeState,
   status: Int,
@@ -257,147 +264,7 @@ fn encode_stream(
   }
 }
 
-fn build_head(
-  state: EncodeState,
-  status: Int,
-  keep_alive: http1.KeepAlive,
-  framing_headers: BitArray,
-) -> bytes_tree.BytesTree {
-  let connection_header = case keep_alive {
-    http1.KeepAlive -> <<"connection: keep-alive\r\n">>
-    http1.CloseAfterResponse -> <<"connection: close\r\n">>
-  }
-
-  state.header_lines
-  |> bytes_tree.append(connection_header)
-  |> bytes_tree.append(framing_headers)
-  |> bytes_tree.append(<<"\r\n">>)
-  |> bytes_tree.prepend(status_line(status))
-}
-
-pub type ResponseWriter =
-  http1.ResponseWriter
-
-const last_chunk = <<"0\r\n\r\n">>
-
-pub const continue_response = <<"HTTP/1.1 100 Continue\r\n\r\n">>
-
-pub fn frame_stream_chunk(
-  chunk: bytes_tree.BytesTree,
-  framing: http1.StreamFraming,
-) -> bytes_tree.BytesTree {
-  case framing {
-    http1.CloseDelimitedStream -> chunk
-
-    http1.ChunkedStream ->
-      case bytes_tree.byte_size(chunk) {
-        0 -> chunk
-
-        size ->
-          bytes_tree.new()
-          |> bytes_tree.append_string(int.to_base16(size))
-          |> bytes_tree.append(<<"\r\n">>)
-          |> bytes_tree.append_tree(chunk)
-          |> bytes_tree.append(<<"\r\n">>)
-      }
-  }
-}
-
-pub fn send_chunk(
-  writer: ResponseWriter,
-  chunk: BitArray,
-) -> Result(ResponseWriter, socket.SocketError) {
-  case chunk {
-    <<>> -> Ok(writer)
-
-    _chunk ->
-      frame_stream_chunk(bytes_tree.from_bit_array(chunk), writer.framing)
-      |> write(writer, _)
-      |> result.replace(writer)
-  }
-}
-
-pub fn finish_chunk(
-  writer: ResponseWriter,
-  chunk: BitArray,
-) -> Result(Nil, socket.SocketError) {
-  let bytes = case writer.framing {
-    http1.ChunkedStream ->
-      bytes_tree.append(
-        frame_stream_chunk(bytes_tree.from_bit_array(chunk), writer.framing),
-        last_chunk,
-      )
-
-    http1.CloseDelimitedStream -> bytes_tree.from_bit_array(chunk)
-  }
-
-  write(writer, bytes) |> signal_stream_finished(writer, _)
-}
-
-pub fn finish_with_trailers(
-  writer: ResponseWriter,
-  trailers: List(#(String, String)),
-) -> Result(Nil, socket.SocketError) {
-  use trailers <- result.try(case field.response_trailers(trailers) {
-    Ok(fields) -> Ok(fields)
-    Error(Nil) -> {
-      let _closed = socket.close(writer.transport, writer.socket)
-      Error(socket.Closed)
-    }
-  })
-  let bytes =
-    list.fold(
-      trailers,
-      bytes_tree.from_bit_array(<<"0\r\n">>),
-      fn(bytes, trailer) {
-        let #(name, value) = trailer
-        bytes_tree.append(bytes, <<name:utf8, ": ", value:utf8, "\r\n">>)
-      },
-    )
-    |> bytes_tree.append(<<"\r\n">>)
-  write(writer, bytes) |> signal_stream_finished(writer, _)
-}
-
-pub fn finish_response(
-  writer: ResponseWriter,
-) -> Result(Nil, socket.SocketError) {
-  end_stream(writer.transport, writer.socket, writer.framing)
-  |> signal_stream_finished(writer, _)
-}
-
-fn write(
-  writer: ResponseWriter,
-  bytes: bytes_tree.BytesTree,
-) -> Result(Nil, socket.SocketError) {
-  socket.send(writer.transport, writer.socket, bytes)
-}
-
-pub fn end_stream(
-  transport: socket.Transport,
-  socket: socket.Socket,
-  framing: http1.StreamFraming,
-) -> Result(Nil, socket.SocketError) {
-  case framing {
-    http1.ChunkedStream ->
-      socket.send(transport, socket, bytes_tree.from_bit_array(last_chunk))
-    http1.CloseDelimitedStream -> Ok(Nil)
-  }
-}
-
-fn signal_stream_finished(
-  writer: ResponseWriter,
-  sent: Result(Nil, socket.SocketError),
-) -> Result(Nil, socket.SocketError) {
-  let keep_alive = case sent {
-    Ok(Nil) -> writer.keep_alive
-    Error(_reason) -> http1.CloseAfterResponse
-  }
-
-  http1.ResponseStreamFinished(keep_alive:)
-  |> process.send(writer.request_signals, _)
-
-  sent
-}
+// Response headers ------------------------------------------------------------
 
 type Reserved {
   Framing
@@ -424,7 +291,9 @@ fn encode_headers(
   let initial = EncodeState(bytes_tree.new(), http1.KeepAlive)
   use state, #(name, value) <- list.try_fold(headers, initial)
 
-  case name |> bit_array.from_string |> field.lowercase_ascii, reserved {
+  let lowered_name = name |> bit_array.from_string |> field.lowercase_ascii
+
+  case lowered_name, reserved {
     <<"date">>, _reserved -> Ok(state)
     <<"content-length">>, _reserved | <<"transfer-encoding">>, _reserved ->
       Ok(state)
@@ -440,6 +309,7 @@ fn encode_headers(
             True -> http1.CloseAfterResponse
             False -> state.keep_alive
           }
+
           Ok(EncodeState(..state, keep_alive:))
         }
 
@@ -469,6 +339,38 @@ fn append_header(
 
     _name, _value -> Error(UnsafeHeader(name))
   }
+}
+
+fn build_head(
+  state: EncodeState,
+  status: Int,
+  keep_alive: http1.KeepAlive,
+  framing_headers: BitArray,
+) -> bytes_tree.BytesTree {
+  let connection_header = case keep_alive {
+    http1.KeepAlive -> <<"connection: keep-alive\r\n">>
+    http1.CloseAfterResponse -> <<"connection: close\r\n">>
+  }
+
+  state.header_lines
+  |> bytes_tree.append(connection_header)
+  |> bytes_tree.append(framing_headers)
+  |> bytes_tree.append(<<"\r\n">>)
+  |> bytes_tree.prepend(status_line(status))
+}
+
+// Status lines and built-in responses -----------------------------------------
+
+pub const continue_response = <<"HTTP/1.1 100 Continue\r\n\r\n">>
+
+pub fn error_response(status: Int) -> bytes_tree.BytesTree {
+  EncodeState(
+    bytes_tree.from_bit_array(date_line(date())),
+    http1.CloseAfterResponse,
+  )
+  |> build_head(status, http1.CloseAfterResponse, <<
+    "content-length: 0\r\n",
+  >>)
 }
 
 fn status_line(status: Int) -> BitArray {
@@ -539,19 +441,7 @@ fn status_line(status: Int) -> BitArray {
   }
 }
 
-pub fn error_response(status: Int) -> bytes_tree.BytesTree {
-  EncodeState(
-    bytes_tree.from_bit_array(date_line(date())),
-    http1.CloseAfterResponse,
-  )
-  |> build_head(status, http1.CloseAfterResponse, <<
-    "content-length: 0\r\n",
-  >>)
-}
-
-pub fn internal_server_error() -> bytes_tree.BytesTree {
-  error_response(500)
-}
+// Date header -----------------------------------------------------------------
 
 fn refresh_date(
   cache: option.Option(CachedDate),
@@ -582,3 +472,124 @@ fn date() -> BitArray
 
 @external(erlang, "gnomon", "date")
 fn date_at(stamp: Int) -> BitArray
+
+// Streaming responses ---------------------------------------------------------
+
+pub type ResponseWriter =
+  http1.ResponseWriter
+
+const last_chunk = <<"0\r\n\r\n">>
+
+pub fn send_chunk(
+  writer: ResponseWriter,
+  chunk: BitArray,
+) -> Result(ResponseWriter, socket.SocketError) {
+  case chunk {
+    <<>> -> Ok(writer)
+
+    _chunk ->
+      frame_stream_chunk(bytes_tree.from_bit_array(chunk), writer.framing)
+      |> socket.send(writer.transport, writer.socket, _)
+      |> result.replace(writer)
+  }
+}
+
+pub fn finish_chunk(
+  writer: ResponseWriter,
+  chunk: BitArray,
+) -> Result(Nil, socket.SocketError) {
+  let bytes = case writer.framing {
+    http1.ChunkedStream ->
+      bytes_tree.append(
+        frame_stream_chunk(bytes_tree.from_bit_array(chunk), writer.framing),
+        last_chunk,
+      )
+
+    http1.CloseDelimitedStream -> bytes_tree.from_bit_array(chunk)
+  }
+
+  socket.send(writer.transport, writer.socket, bytes)
+  |> signal_stream_finished(writer, _)
+}
+
+pub fn finish_with_trailers(
+  writer: ResponseWriter,
+  trailers: List(#(String, String)),
+) -> Result(Nil, socket.SocketError) {
+  use trailers <- result.try(case field.response_trailers(trailers) {
+    Ok(fields) -> Ok(fields)
+    Error(Nil) -> {
+      let _closed = socket.close(writer.transport, writer.socket)
+      Error(socket.Closed)
+    }
+  })
+
+  let bytes =
+    list.fold(
+      trailers,
+      bytes_tree.from_bit_array(<<"0\r\n">>),
+      fn(bytes, trailer) {
+        let #(name, value) = trailer
+        bytes_tree.append(bytes, <<name:utf8, ": ", value:utf8, "\r\n">>)
+      },
+    )
+    |> bytes_tree.append(<<"\r\n">>)
+
+  socket.send(writer.transport, writer.socket, bytes)
+  |> signal_stream_finished(writer, _)
+}
+
+pub fn finish_response(
+  writer: ResponseWriter,
+) -> Result(Nil, socket.SocketError) {
+  end_stream(writer.transport, writer.socket, writer.framing)
+  |> signal_stream_finished(writer, _)
+}
+
+pub fn frame_stream_chunk(
+  chunk: bytes_tree.BytesTree,
+  framing: http1.StreamFraming,
+) -> bytes_tree.BytesTree {
+  case framing {
+    http1.CloseDelimitedStream -> chunk
+
+    http1.ChunkedStream ->
+      case bytes_tree.byte_size(chunk) {
+        0 -> chunk
+
+        size ->
+          bytes_tree.new()
+          |> bytes_tree.append_string(int.to_base16(size))
+          |> bytes_tree.append(<<"\r\n">>)
+          |> bytes_tree.append_tree(chunk)
+          |> bytes_tree.append(<<"\r\n">>)
+      }
+  }
+}
+
+pub fn end_stream(
+  transport: socket.Transport,
+  socket: socket.Socket,
+  framing: http1.StreamFraming,
+) -> Result(Nil, socket.SocketError) {
+  case framing {
+    http1.ChunkedStream ->
+      socket.send(transport, socket, bytes_tree.from_bit_array(last_chunk))
+    http1.CloseDelimitedStream -> Ok(Nil)
+  }
+}
+
+fn signal_stream_finished(
+  writer: ResponseWriter,
+  sent: Result(Nil, socket.SocketError),
+) -> Result(Nil, socket.SocketError) {
+  let keep_alive = case sent {
+    Ok(Nil) -> writer.keep_alive
+    Error(_reason) -> http1.CloseAfterResponse
+  }
+
+  http1.ResponseStreamFinished(keep_alive:)
+  |> process.send(writer.request_signals, _)
+
+  sent
+}

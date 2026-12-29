@@ -13,6 +13,8 @@ import gleam/result
 import logging
 import websocks
 
+// Request handling ------------------------------------------------------------
+
 pub fn start(
   connection_messages: process.Subject(connection.ConnectionMessage),
   commands: process.Subject(http2.StreamCommand),
@@ -41,6 +43,7 @@ pub fn start(
 
     Error(details) -> {
       logging.log(logging.Error, "Caught a crash in the handler: " <> details)
+
       process.send(
         connection_messages,
         connection.Http2Respond(stream_id, handler.on_crash),
@@ -58,11 +61,13 @@ fn dispatch_response(
   websocket_limits: websocks.Limits,
 ) -> Nil {
   let plan = encoder.response_plan(response.status, method == http.Head)
+
   case response.body, plan {
     connection.Websocket(connection.WebsocketSession(compression:, handler:)),
       encoder.SendBody
     -> {
       let lifecycle_signals = process.new_subject()
+
       use writer <- with_stream_writer(
         commands,
         stream_id,
@@ -95,6 +100,7 @@ fn dispatch_response(
           ..response,
           headers: encoder.event_stream_headers(response.headers),
         )
+
       use writer <- with_stream_writer(
         commands,
         stream_id,
@@ -120,6 +126,11 @@ fn apply_session_outcome(outcome: connection.Outcome) -> Nil {
     connection.StoppedAbnormal(reason) -> exit_worker(reason)
   }
 }
+
+@external(erlang, "ewe_ffi", "exit_self")
+fn exit_worker(reason: String) -> a
+
+// Streaming responses ---------------------------------------------------------
 
 fn with_stream_writer(
   commands: process.Subject(http2.StreamCommand),
@@ -148,7 +159,8 @@ fn with_stream_writer(
     ),
   )
 
-  case write_result_from_ack(http2.receive_reply(ack_ref)) {
+  let ack_result = http2.receive_reply(ack_ref)
+  case write_result_from_ack(ack_result) {
     Ok(Nil) ->
       on_writer_ready(http2.ResponseWriter(
         commands:,
@@ -159,51 +171,6 @@ fn with_stream_writer(
 
     Error(_interrupted) -> Nil
   }
-}
-
-pub fn write(
-  writer: http2.ResponseWriter,
-  data: BitArray,
-  response_end: http2.ResponseEnd,
-) -> Result(Nil, http2.Interrupted) {
-  queue_write(writer, data, response_end)
-  write_result_from_ack(http2.receive_reply(writer.ack_ref))
-}
-
-pub fn write_within(
-  writer: http2.ResponseWriter,
-  data: BitArray,
-  response_end: http2.ResponseEnd,
-  timeout_ms: Int,
-) -> Result(Nil, http2.Interrupted) {
-  queue_write(writer, data, response_end)
-  write_result_from_ack(http2.receive_reply_within(writer.ack_ref, timeout_ms))
-}
-
-fn write_result_from_ack(
-  ack: Result(http2.WriteAck, http2.Interrupted),
-) -> Result(Nil, http2.Interrupted) {
-  case ack {
-    Ok(http2.Accepted) -> Ok(Nil)
-    Ok(http2.WriteClosed) -> Error(http2.StreamEnded)
-    Error(interrupted) -> Error(interrupted)
-  }
-}
-
-fn queue_write(
-  writer: http2.ResponseWriter,
-  data: BitArray,
-  response_end: http2.ResponseEnd,
-) -> Nil {
-  process.send(
-    writer.commands,
-    http2.WriteData(
-      stream_id: writer.stream_id,
-      data:,
-      response_end:,
-      ack: writer.ack,
-    ),
-  )
 }
 
 pub fn send_chunk(
@@ -232,6 +199,7 @@ pub fn finish_with_trailers(
     Ok(trailers) -> write(writer, <<>>, http2.Trailers(trailers))
     Error(Nil) -> {
       process.send(writer.commands, http2.AbortResponse(writer.stream_id))
+
       Error(http2.EweStreamReset)
     }
   }
@@ -243,5 +211,50 @@ pub fn finish_response(
   write(writer, <<>>, http2.EndStream)
 }
 
-@external(erlang, "ewe_ffi", "exit_self")
-fn exit_worker(reason: String) -> a
+// Write acknowledgements ------------------------------------------------------
+
+// An acknowledgement lets the worker continue before the socket write finishes.
+pub fn write(
+  writer: http2.ResponseWriter,
+  data: BitArray,
+  response_end: http2.ResponseEnd,
+) -> Result(Nil, http2.Interrupted) {
+  queue_write(writer, data, response_end)
+  write_result_from_ack(http2.receive_reply(writer.ack_ref))
+}
+
+pub fn write_within(
+  writer: http2.ResponseWriter,
+  data: BitArray,
+  response_end: http2.ResponseEnd,
+  timeout_ms: Int,
+) -> Result(Nil, http2.Interrupted) {
+  queue_write(writer, data, response_end)
+  write_result_from_ack(http2.receive_reply_within(writer.ack_ref, timeout_ms))
+}
+
+fn queue_write(
+  writer: http2.ResponseWriter,
+  data: BitArray,
+  response_end: http2.ResponseEnd,
+) -> Nil {
+  process.send(
+    writer.commands,
+    http2.WriteData(
+      stream_id: writer.stream_id,
+      data:,
+      response_end:,
+      ack: writer.ack,
+    ),
+  )
+}
+
+fn write_result_from_ack(
+  ack: Result(http2.WriteAck, http2.Interrupted),
+) -> Result(Nil, http2.Interrupted) {
+  case ack {
+    Ok(http2.Accepted) -> Ok(Nil)
+    Ok(http2.WriteClosed) -> Error(http2.StreamEnded)
+    Error(interrupted) -> Error(interrupted)
+  }
+}

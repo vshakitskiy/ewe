@@ -1,9 +1,11 @@
 import ewe/internal/handler
 
 pub fn http2_preface_leaves_the_following_settings_frame_test() -> Nil {
-  let buffer = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 0, 0, 0, 4, 0>>
+  let settings_prefix = <<0, 0, 0, 4, 0>>
+  let buffer = <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", settings_prefix:bits>>
+
   assert handler.detect_http2_preface(buffer)
-    == handler.Http2Preface(<<0, 0, 0, 4, 0>>)
+    == handler.Http2Preface(settings_prefix)
 }
 
 pub fn partial_http2_preface_needs_more_data_test() -> Nil {

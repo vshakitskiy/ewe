@@ -8,6 +8,44 @@ import gleam/erlang/process
 import gleam/option
 import tup/socket
 
+// Session handling ------------------------------------------------------------
+
+pub fn run(
+  session_connection: http1_connection.SseConnection,
+  on_init: fn(connection.SseConnection, process.Selector(user_message)) ->
+    #(user_state, process.Selector(user_message)),
+  handler: fn(connection.SseConnection, user_state, user_message) ->
+    connection.Next(user_state, user_message),
+  on_close: fn(user_state) -> Nil,
+) -> connection.Outcome {
+  let #(state, messages) =
+    on_init(connection.Http1Sse(session_connection), process.new_selector())
+
+  let session =
+    Session(
+      session_connection:,
+      handler:,
+      on_close:,
+      selector: socket_session.selector(session_connection.transport, messages),
+      state:,
+      input_state: NoInputReceived,
+    )
+
+  let activated =
+    socket_session.activate(
+      session_connection.transport,
+      session_connection.socket,
+    )
+
+  case activated {
+    Ok(Nil) -> loop(session)
+    Error(reason) -> {
+      let outcome = connection.StoppedAbnormal(socket.describe_error(reason))
+      finish_without_keep_alive(session, outcome)
+    }
+  }
+}
+
 type Session(user_state, user_message) {
   Session(
     session_connection: http1_connection.SseConnection,
@@ -25,39 +63,9 @@ type InputState {
   InputDiscarded
 }
 
-pub fn run(
-  session_connection: http1_connection.SseConnection,
-  on_init: fn(connection.SseConnection, process.Selector(user_message)) ->
-    #(user_state, process.Selector(user_message)),
-  handler: fn(connection.SseConnection, user_state, user_message) ->
-    connection.Next(user_state, user_message),
-  on_close: fn(user_state) -> Nil,
-) -> connection.Outcome {
-  let #(state, messages) =
-    on_init(connection.Http1Sse(session_connection), process.new_selector())
-  let session =
-    Session(
-      session_connection:,
-      handler:,
-      on_close:,
-      selector: socket_session.selector(session_connection.transport, messages),
-      state:,
-      input_state: NoInputReceived,
-    )
-
-  case
-    socket_session.activate(
-      session_connection.transport,
-      session_connection.socket,
-    )
-  {
-    Ok(Nil) -> loop(session)
-    Error(reason) -> socket_failed(session, reason)
-  }
-}
-
 fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
   let conn = session.session_connection
+
   case socket_session.receive(conn.transport, conn.socket, session.selector) {
     socket_session.Data(_data) ->
       loop(Session(..session, input_state: InputDiscarded))
@@ -65,6 +73,7 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
       finish_without_keep_alive(session, connection.Stopped)
     socket_session.Failed(reason) ->
       finish_without_keep_alive(session, connection.StoppedAbnormal(reason))
+
     socket_session.User(message) -> {
       let handle = connection.Http1Sse(conn)
 
@@ -82,12 +91,14 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
           loop(Session(..session, state:, selector:))
         }
 
-        connection.Stop ->
-          finish_session(
-            session,
-            connection.Stopped,
-            keep_alive(session.input_state),
-          )
+        connection.Stop -> {
+          let keep_alive = case session.input_state {
+            NoInputReceived -> http1_connection.KeepAlive
+            InputDiscarded -> http1_connection.CloseAfterResponse
+          }
+
+          finish_session(session, connection.Stopped, keep_alive)
+        }
 
         connection.StopAbnormal(reason) ->
           finish_without_keep_alive(session, connection.StoppedAbnormal(reason))
@@ -96,21 +107,7 @@ fn loop(session: Session(user_state, user_message)) -> connection.Outcome {
   }
 }
 
-fn keep_alive(input_state: InputState) -> http1_connection.KeepAlive {
-  case input_state {
-    NoInputReceived -> http1_connection.KeepAlive
-    InputDiscarded -> http1_connection.CloseAfterResponse
-  }
-}
-
-fn socket_failed(
-  session: Session(user_state, user_message),
-  reason: socket.SocketError,
-) -> connection.Outcome {
-  socket.describe_error(reason)
-  |> connection.StoppedAbnormal
-  |> finish_without_keep_alive(session, _)
-}
+// Session shutdown ------------------------------------------------------------
 
 fn finish_without_keep_alive(
   session: Session(user_state, user_message),
@@ -127,14 +124,15 @@ fn finish_session(
   let session_connection = session.session_connection
   let transport = session_connection.transport
   let socket = session_connection.socket
+
   let reuse = case keep_alive {
     http1_connection.KeepAlive ->
       socket_session.restore_passive(transport, socket)
     http1_connection.CloseAfterResponse -> http1_connection.CloseAfterResponse
   }
-  let keep_alive = case
-    encoder.end_stream(transport, socket, session_connection.framing)
-  {
+
+  let sent = encoder.end_stream(transport, socket, session_connection.framing)
+  let keep_alive = case sent {
     Ok(Nil) -> reuse
     Error(_reason) -> http1_connection.CloseAfterResponse
   }
@@ -149,6 +147,8 @@ fn finish_session(
 
   outcome
 }
+
+// Sending events --------------------------------------------------------------
 
 pub fn send(
   session_connection: http1_connection.SseConnection,

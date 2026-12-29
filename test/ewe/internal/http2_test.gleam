@@ -20,69 +20,7 @@ import gleam/otp/actor
 import gleam/result
 import gleam/string
 
-fn app(req: request.Request(ewe.Connection)) -> response.Response(ewe.Body) {
-  case request.path_segments(req) {
-    ["hello"] -> text(200, "hello")
-
-    ["big", size] -> {
-      let assert Ok(size) = int.parse(size)
-      response.new(200)
-      |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(filler(size))))
-    }
-
-    ["hang"] -> {
-      process.sleep_forever()
-      text(200, "")
-    }
-
-    _path -> text(404, "")
-  }
-}
-
-fn text(status: Int, body: String) -> response.Response(ewe.Body) {
-  response.new(status) |> response.set_body(ewe.Text(body))
-}
-
-fn filler(size: Int) -> BitArray {
-  string.repeat("x", size) |> bit_array.from_string
-}
-
-fn connect_test_client() -> client.Client {
-  client.serve(app) |> client.handshake([])
-}
-
-fn connect_test_client_with_options(
-  options: ewe.Http2Options,
-) -> client.Client {
-  client.serve_with(app, options) |> client.handshake([])
-}
-
-fn expect_goaway(client: client.Client, error: frame.ErrorCode) -> Nil {
-  let #(received, client) =
-    client.skip_until(client, fn(received) {
-      case received {
-        frame.Goaway(..) -> True
-        _frame -> False
-      }
-    })
-  let assert frame.Goaway(error: sent, ..) = received
-
-  assert sent == error
-  assert client.is_closed(client)
-}
-
-fn expect_reset(
-  client: client.Client,
-  stream_id: Int,
-  error: frame.ErrorCode,
-) -> client.Client {
-  let #(received, client) = client.receive(client)
-
-  assert received == frame.RstStream(stream_id:, error:)
-  client
-}
-
-// Handshake and settings
+// Handshake and settings ------------------------------------------------------
 
 pub fn frame_before_client_settings_is_protocol_error_test() -> Nil {
   client.serve(app)
@@ -139,29 +77,238 @@ pub fn header_table_size_from_client_is_honoured_test() -> Nil {
     client.serve(app)
     |> client.handshake([frame.HeaderTableSize(0)])
     |> client.get(1, "/hello")
+
   let #(received, _client) = client.receive(client)
 
   let assert frame.Headers(fragment: <<0x20, _rest:bits>>, ..) = received
   Nil
 }
 
-// Request data and flow control
+// Request body reads ----------------------------------------------------------
 
-fn await_processed_frames(client: client.Client) -> client.Client {
-  let data = <<"body-ack">>
-  let #(reply, client) =
-    client.send(client, frame.Ping(ack: False, data:))
-    |> client.receive_any
+pub fn request_body_round_trips_test() -> Nil {
+  let chunk = filler(16_000)
 
-  assert reply == frame.Ping(ack: True, data:)
-  client
+  let client =
+    client.serve(fn(request) {
+      let assert Ok(request) = ewe.read_body(request, 10_000_000)
+
+      response.new(200)
+      |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(request.body)))
+    })
+    |> client.handshake([])
+    |> client.headers(1, client.request_fields("POST", "/"), False)
+
+  let client =
+    int.range(from: 0, to: 11, with: client, run: fn(client, _index) {
+      client.data(client, 1, chunk, False)
+    })
+    |> client.data(1, chunk, True)
+
+  let #(received, _client) = client.response(client, 1)
+  let assert client.Response(status: 200, body: echoed, ..) = received
+
+  assert echoed == filler(192_000)
 }
 
-@external(erlang, "ewe_ffi", "message_queue_length")
-fn message_queue_length() -> Int
+pub fn buffered_final_data_spans_partial_reads_test() -> Nil {
+  let started = process.new_subject()
+
+  let client =
+    client.serve(fn(req) {
+      let release = process.new_subject()
+      process.send(started, release)
+      let assert Ok(Nil) = process.receive(release, 2000)
+      let assert Ok(ewe.Chunk(<<"abcd">>, req)) = ewe.read_body_chunk(req, 4, 6)
+      let assert Ok(ewe.Chunk(<<"ef">>, req)) = ewe.read_body_chunk(req, 4, 6)
+      let assert Ok(ewe.Done(_done)) = ewe.read_body_chunk(req, 4, 6)
+      text(200, "ok")
+    })
+    |> client.handshake([])
+    |> client.headers(1, client.request_fields("POST", "/"), False)
+    |> client.data(1, <<"ab">>, False)
+    |> client.data(1, <<"cdef">>, True)
+    |> await_processed_frames
+
+  let assert Ok(release) = process.receive(started, 1000)
+  process.send(release, Nil)
+  let #(received, _client) = client.response(client, 1)
+  let assert client.Response(status: 200, ..) = received
+  Nil
+}
+
+pub fn waiting_reader_and_buffered_trailers_on_concurrent_streams_test() -> Nil {
+  let ready = process.new_subject()
+  let blocked = process.new_subject()
+
+  let client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      case req.path {
+        "/waiting" -> {
+          let assert connection.Http2(input) = req.body
+          let events = process.new_subject()
+          process.send(
+            input.commands,
+            stream.ReadBody(input.stream_id, stream.WebsocketReader(events)),
+          )
+          let assert Ok(owner) = connection.parent_pid()
+          let _state = system_state(owner, 1000)
+          process.send(ready, Nil)
+          let assert Ok(stream.DoneEvent([])) = process.receive(events, 2000)
+          text(200, "done")
+        }
+        _path -> {
+          let release = process.new_subject()
+          process.send(blocked, release)
+          let assert Ok(Nil) = process.receive(release, 2000)
+          let assert Ok(req) = ewe.read_body(req, 6)
+          assert req.body == <<"abcdef">>
+          let assert Ok(trailer) = request.get_header(req, "x-trailer")
+          text(200, trailer)
+        }
+      }
+    })
+    |> client.handshake([])
+    |> client.headers(1, client.request_fields("POST", "/buffered"), False)
+    |> client.data(1, <<"abc">>, False)
+    |> client.headers(3, client.request_fields("POST", "/waiting"), False)
+
+  let assert Ok(Nil) = process.receive(ready, 1000)
+  let #(received, client) =
+    client.data(client, 1, <<"def">>, False)
+    |> client.headers(1, [#("x-trailer", "present")], True)
+    |> client.data(3, <<>>, True)
+    |> client.response(3)
+  let assert client.Response(status: 200, body: <<"done">>, ..) = received
+
+  let assert Ok(release) = process.receive(blocked, 1000)
+  process.send(release, Nil)
+  let #(received, _client) = client.response(client, 1)
+  let assert client.Response(status: 200, body: <<"present">>, ..) = received
+  Nil
+}
+
+pub fn trailers_reach_the_handler_test() -> Nil {
+  let #(received, _client) =
+    client.serve(fn(request) {
+      let assert Ok(request) = ewe.read_body(request, 10_000_000)
+      let assert Ok(trailer) = request.get_header(request, "x-trailer")
+      text(200, trailer)
+    })
+    |> client.handshake([])
+    |> client.headers(1, client.request_fields("POST", "/"), False)
+    |> client.data(1, <<"body">>, False)
+    |> client.headers(1, [#("x-trailer", "present")], True)
+    |> client.response(1)
+
+  let assert client.Response(status: 200, body: <<"present">>, ..) = received
+  Nil
+}
+
+pub fn final_data_shorter_than_content_length_resets_the_stream_test() -> Nil {
+  let fields =
+    list.append(client.request_fields("POST", "/hang"), [
+      #("content-length", "5"),
+    ])
+  connect_test_client()
+  |> client.headers(1, fields, False)
+  |> client.data(1, <<"ab">>, False)
+  |> client.data(1, <<"cd">>, True)
+  |> expect_reset(1, frame.ProtocolError)
+  Nil
+}
+
+pub fn end_stream_with_nonzero_content_length_is_reset_test() -> Nil {
+  connect_test_client()
+  |> client.headers(
+    1,
+    list.append(client.request_fields("POST", "/hello"), [
+      #("content-length", "3"),
+    ]),
+    True,
+  )
+  |> expect_reset(1, frame.ProtocolError)
+  Nil
+}
+
+pub fn reading_the_body_again_after_the_stream_ended_returns_at_once_test() -> Nil {
+  let parent = process.new_subject()
+  let _client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      let assert Ok(_read) = ewe.read_body(req, 100)
+      use writer <- ewe.stream_response(response.new(200))
+      let assert Ok(Nil) = ewe.finish_response(writer)
+      process.send(
+        parent,
+        ewe.read_body(req, 100) |> result.map(fn(req) { req.body }),
+      )
+      Ok(Nil)
+    })
+    |> client.handshake([])
+    |> client.headers(1, client.request_fields("POST", "/"), False)
+    |> client.data(1, <<"body">>, True)
+  assert process.receive(parent, 1000) == Ok(Ok(<<>>))
+}
+
+// Pending reads ---------------------------------------------------------------
+
+pub fn final_data_satisfies_a_pending_read_test() -> Nil {
+  let result =
+    with_pending_read(fn(client) {
+      client.data(client, 1, <<"final">>, True)
+      Nil
+    })
+  assert result == Ok(<<"final">>)
+}
+
+pub fn reset_interrupts_a_pending_read_test() -> Nil {
+  let result =
+    with_pending_read(fn(client) {
+      client.send(client, frame.RstStream(1, frame.Cancel))
+      Nil
+    })
+  assert result == Error(ewe.InvalidBody)
+}
+
+pub fn disconnect_interrupts_a_pending_read_test() -> Nil {
+  assert with_pending_read(client.close) == Error(ewe.InvalidBody)
+}
+
+fn with_pending_read(
+  action: fn(client.Client) -> Nil,
+) -> Result(BitArray, ewe.BodyError) {
+  let commands = process.new_subject()
+  let started = process.new_subject()
+  let finished = process.new_subject()
+
+  let client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      process.trap_exits(True)
+      let assert connection.Http2(input) = req.body
+      process.send(started, input.commands)
+      let input = stream.RequestStream(..input, commands:)
+      let req = request.set_body(req, connection.Http2(input))
+      let result = ewe.read_body(req, 100) |> result.map(fn(read) { read.body })
+      process.send(finished, result)
+      text(200, "")
+    })
+    |> client.handshake([])
+    |> client.headers(1, client.request_fields("POST", "/"), False)
+  let assert Ok(destination) = process.receive(started, 1000)
+  let assert Ok(stream.ReadBody(..) as read) = process.receive(commands, 1000)
+  process.send(destination, read)
+  let assert Ok(owner) = process.subject_owner(destination)
+  let _state = system_state(owner, 1000)
+  action(client)
+  let assert Ok(result) = process.receive(finished, 1000)
+  result
+}
+
+// Body read timeouts ----------------------------------------------------------
 
 pub fn timed_out_read_rejects_late_body_and_trailers_test() -> Nil {
   let timed_out = process.new_subject()
+
   let handler = fn(req) {
     let assert Error(ewe.InvalidBody) = ewe.read_body_chunk(req, 4, 32_768)
     let release = process.new_subject()
@@ -172,6 +319,7 @@ pub fn timed_out_read_rejects_late_body_and_trailers_test() -> Nil {
     let assert Error(ewe.InvalidBody) = ewe.read_body_chunk(req, 4, 32_768)
     text(408, "timeout")
   }
+
   let options =
     ewe.Http2Options(
       ..ewe.default_http2_options(),
@@ -180,6 +328,7 @@ pub fn timed_out_read_rejects_late_body_and_trailers_test() -> Nil {
       recv_window_low_water_mark: 8192,
       recv_window_high_water_mark: 16_384,
     )
+
   let client =
     client.serve_with(handler, options)
     |> client.handshake([])
@@ -199,6 +348,7 @@ pub fn timed_out_read_rejects_late_body_and_trailers_test() -> Nil {
 pub fn whole_body_timeout_after_a_prefix_is_terminal_test() -> Nil {
   let started = process.new_subject()
   let timed_out = process.new_subject()
+
   let handler = fn(req) {
     let start = process.new_subject()
     process.send(started, start)
@@ -211,6 +361,7 @@ pub fn whole_body_timeout_after_a_prefix_is_terminal_test() -> Nil {
     let assert Error(ewe.InvalidBody) = ewe.read_body(req, 100)
     text(408, "")
   }
+
   let options =
     ewe.Http2Options(..ewe.default_http2_options(), body_read_timeout: 20)
   let client =
@@ -241,6 +392,7 @@ pub fn timed_out_handler_can_respond_before_end_stream_test() -> Nil {
       _path -> app(req)
     }
   }
+
   let options =
     ewe.Http2Options(..ewe.default_http2_options(), body_read_timeout: 20)
   let #(received, client) =
@@ -260,20 +412,20 @@ pub fn timed_out_handler_can_respond_before_end_stream_test() -> Nil {
 pub fn delayed_body_command_and_reply_expire_with_the_worker_read_test() -> Nil {
   let commands = process.new_subject()
   let finished = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    let assert connection.Http2(input) = req.body
-    let delayed =
-      stream.RequestStream(..input, commands:, body_read_timeout_ms: 20)
-    let assert Error(body.InvalidBody) = stream.read_body(delayed, 100)
-    let release = process.new_subject()
-    process.send(finished, #(input.commands, release))
-    let assert Ok(Nil) = process.receive(release, 2000)
-    assert message_queue_length() == 0
-    let assert Error(ewe.InvalidBody) = ewe.read_body(req, 100)
-    text(408, "")
-  }
+
   let client =
-    client.serve(handler)
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      let assert connection.Http2(input) = req.body
+      let delayed =
+        stream.RequestStream(..input, commands:, body_read_timeout_ms: 20)
+      let assert Error(body.InvalidBody) = stream.read_body(delayed, 100)
+      let release = process.new_subject()
+      process.send(finished, #(input.commands, release))
+      let assert Ok(Nil) = process.receive(release, 2000)
+      assert message_queue_length() == 0
+      let assert Error(ewe.InvalidBody) = ewe.read_body(req, 100)
+      text(408, "")
+    })
     |> client.handshake([])
     |> client.headers(1, client.request_fields("POST", "/"), False)
     |> client.data(1, <<"buffered">>, True)
@@ -292,159 +444,97 @@ pub fn delayed_body_command_and_reply_expire_with_the_worker_read_test() -> Nil 
   Nil
 }
 
-fn with_pending_read(
-  action: fn(client.Client) -> Nil,
-) -> Result(BitArray, ewe.BodyError) {
-  let commands = process.new_subject()
-  let started = process.new_subject()
-  let finished = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    process.trap_exits(True)
-    let assert connection.Http2(input) = req.body
-    process.send(started, input.commands)
-    let input = stream.RequestStream(..input, commands:)
-    let req = request.set_body(req, connection.Http2(input))
-    let result = ewe.read_body(req, 100) |> result.map(fn(read) { read.body })
-    process.send(finished, result)
-    text(200, "")
-  }
+@external(erlang, "ewe_ffi", "message_queue_length")
+fn message_queue_length() -> Int
+
+// Expectations ----------------------------------------------------------------
+
+pub fn continue_precedes_body_and_final_response_test() -> Nil {
   let client =
-    client.serve(handler)
+    client.serve(fn(req) {
+      let assert Ok(read) = ewe.read_body(req, 100)
+      assert read.body == <<"ab">>
+      text(200, "done")
+    })
     |> client.handshake([])
-    |> client.headers(1, client.request_fields("POST", "/"), False)
-  let assert Ok(destination) = process.receive(started, 1000)
-  let assert Ok(stream.ReadBody(..) as read) = process.receive(commands, 1000)
-  process.send(destination, read)
-  let assert Ok(owner) = process.subject_owner(destination)
-  let _state = system_state(owner, 1000)
-  action(client)
-  let assert Ok(result) = process.receive(finished, 1000)
-  result
+    |> client.headers(1, expect_fields("other, 100-Continue"), False)
+
+  let #(received, client) = client.receive(client)
+  let assert frame.Headers(
+    stream_id: 1,
+    end_stream: False,
+    end_headers: True,
+    fragment:,
+    ..,
+  ) = received
+  let #(fields, client) = client.decode_block(client, [fragment], True)
+  assert fields == [#(":status", "100")]
+  let client = client.data(client, 1, <<"a">>, False)
+  assert client.is_quiet(client)
+  let #(final, _client) =
+    client.data(client, 1, <<"b">>, True) |> client.response(1)
+  let assert client.Response(status: 200, body: <<"done">>, ..) = final
+  Nil
 }
 
-pub fn final_data_satisfies_a_pending_read_test() -> Nil {
-  let result =
-    with_pending_read(fn(client) {
-      client.data(client, 1, <<"final">>, True)
-      Nil
-    })
-  assert result == Ok(<<"final">>)
-}
-
-pub fn reset_interrupts_a_pending_read_test() -> Nil {
-  let result =
-    with_pending_read(fn(client) {
-      client.send(client, frame.RstStream(1, frame.Cancel))
-      Nil
-    })
-  assert result == Error(ewe.InvalidBody)
-}
-
-pub fn disconnect_interrupts_a_pending_read_test() -> Nil {
-  assert with_pending_read(client.close) == Error(ewe.InvalidBody)
-}
-
-pub fn buffered_final_data_spans_partial_reads_test() -> Nil {
-  let started = process.new_subject()
-  let handler = fn(req) {
-    let release = process.new_subject()
-    process.send(started, release)
-    let assert Ok(Nil) = process.receive(release, 2000)
-    let assert Ok(ewe.Chunk(<<"abcd">>, req)) = ewe.read_body_chunk(req, 4, 6)
-    let assert Ok(ewe.Chunk(<<"ef">>, req)) = ewe.read_body_chunk(req, 4, 6)
-    let assert Ok(ewe.Done(_done)) = ewe.read_body_chunk(req, 4, 6)
-    text(200, "ok")
-  }
+pub fn buffered_content_needs_no_continue_test() -> Nil {
+  let release = process.new_subject()
 
   let client =
-    client.serve(handler)
+    client.serve(fn(req) {
+      let ready = process.new_subject()
+      process.send(release, ready)
+      let assert Ok(Nil) = process.receive(ready, 2000)
+      let assert Ok(read) = ewe.read_body(req, 100)
+      assert read.body == <<"ab">>
+      text(200, "done")
+    })
     |> client.handshake([])
-    |> client.headers(1, client.request_fields("POST", "/"), False)
-    |> client.data(1, <<"ab">>, False)
-    |> client.data(1, <<"cdef">>, True)
+    |> client.headers(1, expect_fields("100-continue"), False)
+    |> client.data(1, <<"a">>, False)
     |> await_processed_frames
-
-  let assert Ok(release) = process.receive(started, 1000)
-  process.send(release, Nil)
-  let #(received, _client) = client.response(client, 1)
-  let assert client.Response(status: 200, ..) = received
+  let assert Ok(ready) = process.receive(release, 1000)
+  process.send(ready, Nil)
+  assert client.is_quiet(client)
+  let #(final, _client) =
+    client.data(client, 1, <<"b">>, True) |> client.response(1)
+  let assert client.Response(status: 200, ..) = final
   Nil
 }
 
-pub fn waiting_reader_and_buffered_trailers_on_concurrent_streams_test() -> Nil {
-  let ready = process.new_subject()
-  let blocked = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    case req.path {
-      "/waiting" -> {
-        let assert connection.Http2(input) = req.body
-        let events = process.new_subject()
-        process.send(
-          input.commands,
-          stream.ReadBody(input.stream_id, stream.WebsocketReader(events)),
-        )
-        let assert Ok(owner) = connection.parent_pid()
-        let _state = system_state(owner, 1000)
-        process.send(ready, Nil)
-        let assert Ok(stream.DoneEvent([])) = process.receive(events, 2000)
-        text(200, "done")
-      }
-      _path -> {
-        let release = process.new_subject()
-        process.send(blocked, release)
-        let assert Ok(Nil) = process.receive(release, 2000)
-        let assert Ok(req) = ewe.read_body(req, 6)
-        assert req.body == <<"abcdef">>
-        let assert Ok(trailer) = request.get_header(req, "x-trailer")
-        text(200, trailer)
-      }
-    }
-  }
-
+pub fn quoted_expectation_needs_no_continue_test() -> Nil {
   let client =
-    client.serve(handler)
+    client.serve(fn(req) {
+      let assert Ok(_read) = ewe.read_body(req, 100)
+      text(200, "done")
+    })
     |> client.handshake([])
-    |> client.headers(1, client.request_fields("POST", "/buffered"), False)
-    |> client.data(1, <<"abc">>, False)
-    |> client.headers(3, client.request_fields("POST", "/waiting"), False)
-
-  let assert Ok(Nil) = process.receive(ready, 1000)
-  let #(received, client) =
-    client.data(client, 1, <<"def">>, False)
-    |> client.headers(1, [#("x-trailer", "present")], True)
-    |> client.data(3, <<>>, True)
-    |> client.response(3)
-  let assert client.Response(status: 200, body: <<"done">>, ..) = received
-
-  let assert Ok(release) = process.receive(blocked, 1000)
-  process.send(release, Nil)
-  let #(received, _client) = client.response(client, 1)
-  let assert client.Response(status: 200, body: <<"present">>, ..) = received
+    |> client.headers(1, expect_fields("other=\"a,100-continue,foo\""), False)
+  assert client.is_quiet(client)
+  let #(final, _client) =
+    client.data(client, 1, <<"a">>, True) |> client.response(1)
+  let assert client.Response(status: 200, ..) = final
   Nil
 }
 
-fn before_settings_ack(port: Int) -> client.Client {
-  let #(_ack, client) =
-    client.connect(port)
-    |> client.send(frame.Settings(ack: False, settings: []))
-    |> client.skip_until(fn(received) {
-      received == frame.Settings(ack: True, settings: [])
-    })
-  client
+fn expect_fields(value: String) -> List(#(String, String)) {
+  list.append(client.request_fields("POST", "/"), [#("expect", value)])
 }
+
+// Receive windows -------------------------------------------------------------
 
 pub fn initial_window_increase_does_not_duplicate_stream_credit_test() -> Nil {
   let started = process.new_subject()
-  let handler = fn(req) {
-    let release = process.new_subject()
-    process.send(started, release)
-    let assert Ok(Nil) = process.receive(release, 2000)
-    let assert Ok(read) = ewe.read_body(req, 2)
-    assert read.body == <<"ab">>
-    text(200, "ok")
-  }
+
   let client =
-    client.serve(handler)
+    client.serve(fn(req) {
+      let release = process.new_subject()
+      process.send(started, release)
+      let assert Ok(Nil) = process.receive(release, 2000)
+      let assert Ok(read) = ewe.read_body(req, 2)
+      assert read.body == <<"ab">>
+      text(200, "ok")
+    })
     |> before_settings_ack
     |> client.headers(1, client.request_fields("POST", "/"), False)
     |> client.data(1, <<"a">>, False)
@@ -465,6 +555,7 @@ pub fn initial_window_decrease_refills_a_waiting_reader_test() -> Nil {
     assert read.body == <<"x">>
     text(200, "ok")
   }
+
   let options =
     ewe.Http2Options(
       ..ewe.default_http2_options(),
@@ -492,6 +583,7 @@ pub fn initial_window_decrease_refills_a_waiting_reader_test() -> Nil {
 
 pub fn settings_ack_preserves_buffered_bytes_when_refilling_test() -> Nil {
   let started = process.new_subject()
+
   let handler = fn(req) {
     let release = process.new_subject()
     process.send(started, release)
@@ -500,6 +592,7 @@ pub fn settings_ack_preserves_buffered_bytes_when_refilling_test() -> Nil {
     assert read.body == filler(12_288)
     text(200, "ok")
   }
+
   let options =
     ewe.Http2Options(
       ..ewe.default_http2_options(),
@@ -526,6 +619,7 @@ pub fn settings_ack_preserves_buffered_bytes_when_refilling_test() -> Nil {
 
 pub fn stream_window_accounts_for_buffered_and_delivered_bytes_test() -> Nil {
   let started = process.new_subject()
+
   let handler = fn(req) {
     let release = process.new_subject()
     process.send(started, release)
@@ -533,6 +627,7 @@ pub fn stream_window_accounts_for_buffered_and_delivered_bytes_test() -> Nil {
     let assert Error(ewe.BodyTooLarge) = ewe.read_body(req, 24_576)
     text(413, "")
   }
+
   let options =
     ewe.Http2Options(
       ..ewe.default_http2_options(),
@@ -563,116 +658,6 @@ pub fn stream_window_accounts_for_buffered_and_delivered_bytes_test() -> Nil {
   Nil
 }
 
-pub fn final_data_shorter_than_content_length_resets_the_stream_test() -> Nil {
-  let fields =
-    list.append(client.request_fields("POST", "/hang"), [
-      #("content-length", "5"),
-    ])
-  connect_test_client()
-  |> client.headers(1, fields, False)
-  |> client.data(1, <<"ab">>, False)
-  |> client.data(1, <<"cd">>, True)
-  |> expect_reset(1, frame.ProtocolError)
-  Nil
-}
-
-fn expect_fields(value: String) -> List(#(String, String)) {
-  list.append(client.request_fields("POST", "/"), [#("expect", value)])
-}
-
-pub fn continue_precedes_body_and_final_response_test() -> Nil {
-  let handler = fn(req) {
-    let assert Ok(read) = ewe.read_body(req, 100)
-    assert read.body == <<"ab">>
-    text(200, "done")
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, expect_fields("other, 100-Continue"), False)
-  let #(received, client) = client.receive(client)
-  let assert frame.Headers(
-    stream_id: 1,
-    end_stream: False,
-    end_headers: True,
-    fragment:,
-    ..,
-  ) = received
-  let #(fields, client) = client.decode_block(client, [fragment], True)
-  assert fields == [#(":status", "100")]
-  let client = client.data(client, 1, <<"a">>, False)
-  assert client.is_quiet(client)
-  let #(final, _client) =
-    client.data(client, 1, <<"b">>, True) |> client.response(1)
-  let assert client.Response(status: 200, body: <<"done">>, ..) = final
-  Nil
-}
-
-pub fn buffered_content_needs_no_continue_test() -> Nil {
-  let release = process.new_subject()
-  let handler = fn(req) {
-    let ready = process.new_subject()
-    process.send(release, ready)
-    let assert Ok(Nil) = process.receive(ready, 2000)
-    let assert Ok(read) = ewe.read_body(req, 100)
-    assert read.body == <<"ab">>
-    text(200, "done")
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, expect_fields("100-continue"), False)
-    |> client.data(1, <<"a">>, False)
-    |> await_processed_frames
-  let assert Ok(ready) = process.receive(release, 1000)
-  process.send(ready, Nil)
-  assert client.is_quiet(client)
-  let #(final, _client) =
-    client.data(client, 1, <<"b">>, True) |> client.response(1)
-  let assert client.Response(status: 200, ..) = final
-  Nil
-}
-
-pub fn quoted_expectation_needs_no_continue_test() -> Nil {
-  let handler = fn(req) {
-    let assert Ok(_read) = ewe.read_body(req, 100)
-    text(200, "done")
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, expect_fields("other=\"a,100-continue,foo\""), False)
-  assert client.is_quiet(client)
-  let #(final, _client) =
-    client.data(client, 1, <<"a">>, True) |> client.response(1)
-  let assert client.Response(status: 200, ..) = final
-  Nil
-}
-
-pub fn request_body_round_trips_test() -> Nil {
-  let body = filler(192_000)
-  let handler = fn(request) {
-    let assert Ok(request) = ewe.read_body(request, 10_000_000)
-    response.new(200)
-    |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(request.body)))
-  }
-
-  let client =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, client.request_fields("POST", "/"), False)
-  let client =
-    list.fold([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], client, fn(client, index) {
-      let assert Ok(chunk) = bit_array.slice(body, index * 16_000, 16_000)
-      client.data(client, 1, chunk, index == 11)
-    })
-
-  let #(received, _client) = client.response(client, 1)
-  let assert client.Response(status: 200, body: echoed, ..) = received
-
-  assert echoed == body
-}
-
 pub fn data_beyond_the_stream_window_is_flow_control_error_test() -> Nil {
   connect_test_client_with_options(
     ewe.Http2Options(
@@ -689,11 +674,24 @@ pub fn data_beyond_the_stream_window_is_flow_control_error_test() -> Nil {
   Nil
 }
 
+fn before_settings_ack(port: Int) -> client.Client {
+  let #(_ack, client) =
+    client.connect(port)
+    |> client.send(frame.Settings(ack: False, settings: []))
+    |> client.skip_until(fn(received) {
+      received == frame.Settings(ack: True, settings: [])
+    })
+  client
+}
+
+// Response flow control -------------------------------------------------------
+
 pub fn response_waits_for_the_stream_window_test() -> Nil {
   let client =
     client.serve(app)
     |> client.handshake([frame.InitialWindowSize(10)])
     |> client.get(1, "/big/25")
+
   let #(_headers, client) = client.receive(client)
   let #(first, client) = client.receive(client)
   let assert frame.Data(payload_length: 10, end_stream: False, ..) = first
@@ -705,296 +703,6 @@ pub fn response_waits_for_the_stream_window_test() -> Nil {
     |> client.receive
   let assert frame.Data(payload_length: 15, end_stream: True, ..) = rest
   Nil
-}
-
-fn expect_data(
-  client: client.Client,
-  stream_id: Int,
-  size: Int,
-  end_stream: Bool,
-) -> client.Client {
-  let #(received, client) = client.receive(client)
-  let assert frame.Data(stream_id: id, data:, end_stream: last, ..) = received
-  assert id == stream_id
-  assert last == end_stream
-  assert data == filler(size)
-  client
-}
-
-fn request_response_headers(
-  client: client.Client,
-  stream_id: Int,
-  path: String,
-) -> client.Client {
-  let #(received, client) =
-    client.get(client, stream_id, path) |> client.receive
-  let assert frame.Headers(stream_id: id, end_stream: False, ..) = received
-  assert id == stream_id
-  client
-}
-
-pub fn empty_end_stream_passes_connection_blocked_responses_test() -> Nil {
-  let finished = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    case req.path {
-      "/empty" -> {
-        use writer <- ewe.stream_response(response.new(200))
-        let result = ewe.finish_response(writer)
-        process.send(finished, result)
-        result
-      }
-      _path -> app(req)
-    }
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([frame.InitialWindowSize(200_000)])
-    |> request_response_headers(1, "/big/85535")
-    |> receive_data_bytes(65_535)
-    |> request_response_headers(3, "/big/20000")
-    |> request_response_headers(5, "/empty")
-
-  assert process.receive(finished, 1000) == Ok(Ok(Nil))
-  let client =
-    client.send(client, frame.Ping(ack: False, data: <<"finished">>))
-    |> expect_data(5, 0, True)
-  let #(reply, client) = client.receive(client)
-  assert reply == frame.Ping(ack: True, data: <<"finished">>)
-
-  client.send(client, frame.WindowUpdate(0, 40_000))
-  |> expect_data(1, 16_384, False)
-  |> expect_data(3, 16_384, False)
-  |> expect_data(1, 3616, True)
-  |> expect_data(3, 3616, True)
-  |> await_processed_frames
-  |> client.close
-}
-
-fn receive_response_fields(
-  client: client.Client,
-  end_stream: Bool,
-) -> #(List(#(String, String)), client.Client) {
-  let #(received, client) = client.receive(client)
-  let assert frame.Headers(
-    stream_id: 1,
-    end_stream: ended,
-    end_headers:,
-    fragment:,
-    ..,
-  ) = received
-  assert ended == end_stream
-  client.decode_block(client, [fragment], end_headers)
-}
-
-pub fn trailers_follow_flow_controlled_data_test() -> Nil {
-  let finished = process.new_subject()
-  let handler = fn(_req) {
-    let response =
-      response.new(200)
-      |> response.set_header("content-type", "application/grpc")
-    use writer <- ewe.stream_response(response)
-    use writer <- result.try(ewe.send_chunk(writer, <<"abcd">>))
-    let sent =
-      ewe.finish_with_trailers(writer, [
-        #("grpc-status", "0"),
-        #("x-meta", "one"),
-        #("x-meta", "two"),
-      ])
-    process.send(finished, sent)
-    sent
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([frame.InitialWindowSize(0)])
-    |> client.get(1, "/")
-  let #(initial, client) = receive_response_fields(client, False)
-  assert list.contains(initial, #(":status", "200"))
-  assert process.receive(finished, 1000) == Ok(Ok(Nil))
-  let client = await_processed_frames(client)
-  let #(first, client) =
-    client.send(client, frame.WindowUpdate(1, 2)) |> client.receive
-  assert first == frame.Data(1, False, <<"ab">>, 2)
-  let #(last, client) =
-    client.send(client, frame.WindowUpdate(1, 2)) |> client.receive
-  assert last == frame.Data(1, False, <<"cd">>, 2)
-  let #(fields, client) = receive_response_fields(client, True)
-  assert fields
-    == [#("grpc-status", "0"), #("x-meta", "one"), #("x-meta", "two")]
-  client.close(client)
-}
-
-pub fn trailers_without_data_need_no_window_credit_test() -> Nil {
-  let handler = fn(_req) {
-    use writer <- ewe.stream_response(response.new(200))
-    ewe.finish_with_trailers(writer, [
-      #(":status", "400"),
-      #("content-length", "42"),
-      #("connection", "close"),
-      #("grpc-status", "13"),
-      #("grpc-message", "Internal%20error"),
-    ])
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([frame.InitialWindowSize(0)])
-    |> client.get(1, "/")
-  let #(_initial, client) = receive_response_fields(client, False)
-  let #(fields, client) = receive_response_fields(client, True)
-  assert fields
-    == [#("grpc-status", "13"), #("grpc-message", "Internal%20error")]
-  client.close(client)
-}
-
-pub fn unsafe_trailers_reset_only_the_affected_stream_test() -> Nil {
-  let finished = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    case req.path {
-      "/unsafe" -> {
-        use writer <- ewe.stream_response(response.new(200))
-        let sent =
-          ewe.finish_with_trailers(writer, [
-            #("x-first", "ok"),
-            #("x-test", "a\r\nb"),
-          ])
-        process.send(finished, sent)
-        sent
-      }
-      _path -> app(req)
-    }
-  }
-  let client =
-    client.serve(handler) |> client.handshake([]) |> client.get(1, "/unsafe")
-  let #(_initial, client) = receive_response_fields(client, False)
-  let client = expect_reset(client, 1, frame.InternalError)
-  assert process.receive(finished, 1000) == Ok(Error(ewe.StreamReset))
-  let #(received, client) =
-    client.get(client, 3, "/hello") |> client.response(3)
-  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
-  client.close(client)
-}
-
-pub fn large_trailers_span_a_single_header_block_test() -> Nil {
-  let trailers = [#("x-large", string.repeat("~", 20_000))]
-  let handler = fn(_request) {
-    use writer <- ewe.stream_response(response.new(200))
-    ewe.finish_with_trailers(writer, trailers)
-  }
-  let client =
-    client.serve(handler) |> client.handshake([]) |> client.get(1, "/")
-  let #(_initial, client) = receive_response_fields(client, False)
-  let assert #(
-    frame.Headers(
-      stream_id: 1,
-      end_stream: True,
-      end_headers: False,
-      fragment:,
-      ..,
-    ),
-    client,
-  ) = client.receive(client)
-  let #(fields, client) = client.decode_block(client, [fragment], False)
-  assert fields == trailers
-  client.close(client)
-}
-
-pub fn empty_finish_follows_queued_payload_on_the_same_stream_test() -> Nil {
-  let finished = process.new_subject()
-  let handler = fn(_req) {
-    use writer <- ewe.stream_response(response.new(200))
-    use writer <- result.try(ewe.send_chunk(writer, <<"ab">>))
-    use writer <- result.try(ewe.send_chunk(writer, <<"cd">>))
-    let result = ewe.finish_response(writer)
-    process.send(finished, result)
-    result
-  }
-  let options =
-    ewe.Http2Options(..ewe.default_http2_options(), send_buffer_limit: 2)
-  let client =
-    client.serve_with(handler, options)
-    |> client.handshake([frame.InitialWindowSize(0)])
-    |> request_response_headers(1, "/")
-  let #(first, client) =
-    client.send(client, frame.WindowUpdate(1, 2))
-    |> client.receive
-  let assert frame.Data(data: <<"ab">>, end_stream: False, ..) = first
-  assert process.receive(finished, 1000) == Ok(Ok(Nil))
-  let #(last, client) =
-    await_processed_frames(client)
-    |> client.send(frame.WindowUpdate(1, 2))
-    |> client.receive
-  let assert frame.Data(data: <<"cd">>, end_stream: True, ..) = last
-  await_processed_frames(client) |> client.close
-}
-
-pub fn timed_final_write_drains_after_worker_exit_test() -> Nil {
-  let finished = process.new_subject()
-  let handler = fn(_req) {
-    use writer <- ewe.stream_response(response.new(200))
-    let assert connection.Http2Writer(output) = writer
-    let assert Ok(owner) = connection.parent_pid()
-    let sent = worker.write_within(output, filler(8), stream.EndStream, 20)
-    process.send(finished, #(owner, sent))
-    Ok(Nil)
-  }
-  let options =
-    ewe.Http2Options(..ewe.default_http2_options(), send_buffer_limit: 1)
-  let client =
-    client.serve_with(handler, options)
-    |> client.handshake([frame.InitialWindowSize(0)])
-    |> request_response_headers(1, "/")
-  let assert Ok(#(owner, Error(stream.TimedOut))) =
-    process.receive(finished, 1000)
-  assert client.wait_until(fn() { stream_workers(owner) == [] }, 100)
-  client.send(client, frame.WindowUpdate(1, 8))
-  |> expect_data(1, 8, True)
-  |> await_processed_frames
-  |> client.close
-}
-
-pub fn empty_end_stream_needs_no_stream_credit_test() -> Nil {
-  let handler = fn(_req) {
-    use writer <- ewe.stream_response(response.new(200))
-    ewe.finish_response(writer)
-  }
-  client.serve(handler)
-  |> client.handshake([frame.InitialWindowSize(0)])
-  |> request_response_headers(1, "/")
-  |> expect_data(1, 0, True)
-  |> client.close
-}
-
-pub fn empty_finish_waits_for_negative_stream_credit_to_recover_test() -> Nil {
-  let started = process.new_subject()
-  let finished = process.new_subject()
-  let handler = fn(_req) {
-    use writer <- ewe.stream_response(response.new(200))
-    use writer <- result.try(ewe.send_chunk(writer, filler(10)))
-    let release = process.new_subject()
-    process.send(started, release)
-    let assert Ok(Nil) = process.receive(release, 2000)
-    let result = ewe.finish_response(writer)
-    process.send(finished, result)
-    result
-  }
-  let client =
-    client.serve(handler)
-    |> client.handshake([frame.InitialWindowSize(10)])
-    |> request_response_headers(1, "/")
-    |> expect_data(1, 10, False)
-    |> client.send(
-      frame.Settings(ack: False, settings: [frame.InitialWindowSize(0)]),
-    )
-  let #(ack, client) = client.receive_any(client)
-  assert ack == frame.Settings(ack: True, settings: [])
-  let assert Ok(release) = process.receive(started, 1000)
-  process.send(release, Nil)
-  assert process.receive(finished, 1000) == Ok(Ok(Nil))
-  await_processed_frames(client)
-  |> client.send(frame.WindowUpdate(1, 10))
-  |> await_processed_frames
-  |> client.send(frame.WindowUpdate(1, 1))
-  |> expect_data(1, 0, True)
-  |> client.close
 }
 
 pub fn negative_stream_window_blocks_payload_until_positive_test() -> Nil {
@@ -1013,6 +721,43 @@ pub fn negative_stream_window_blocks_payload_until_positive_test() -> Nil {
   |> client.send(frame.WindowUpdate(1, 5))
   |> expect_data(1, 5, True)
   |> client.close
+}
+
+pub fn raised_initial_window_resumes_a_stalled_response_test() -> Nil {
+  let client =
+    client.serve(app)
+    |> client.handshake([frame.InitialWindowSize(10)])
+    |> client.get(1, "/big/30")
+
+  let #(_headers, client) = client.receive(client)
+  let #(_first, client) = client.receive(client)
+
+  let #(rest, _client) =
+    client.send(
+      client,
+      frame.Settings(ack: False, settings: [frame.InitialWindowSize(30)]),
+    )
+    |> client.receive
+  let assert frame.Data(payload_length: 20, end_stream: True, ..) = rest
+  Nil
+}
+
+pub fn response_waits_for_the_connection_window_test() -> Nil {
+  let client =
+    client.serve(app)
+    |> client.handshake([frame.InitialWindowSize(1_000_000)])
+    |> client.get(1, "/big/70000")
+
+  let #(_headers, client) = client.receive(client)
+  let client = receive_data_bytes(client, 65_535)
+
+  assert client.is_quiet(client)
+
+  let #(rest, _client) =
+    client.send(client, frame.WindowUpdate(0, 10_000))
+    |> client.receive
+  let assert frame.Data(payload_length: 4465, end_stream: True, ..) = rest
+  Nil
 }
 
 pub fn reset_while_connection_blocked_preserves_other_ready_streams_test() -> Nil {
@@ -1045,100 +790,283 @@ pub fn send_budget_resumes_without_another_window_update_test() -> Nil {
   |> client.close
 }
 
-pub fn response_waits_for_the_connection_window_test() -> Nil {
+// End of stream ---------------------------------------------------------------
+
+pub fn empty_end_stream_passes_connection_blocked_responses_test() -> Nil {
+  let finished = process.new_subject()
+
   let client =
-    client.serve(app)
-    |> client.handshake([frame.InitialWindowSize(1_000_000)])
-    |> client.get(1, "/big/70000")
-  let #(_headers, client) = client.receive(client)
-  let client = receive_data_bytes(client, 65_535)
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      case req.path {
+        "/empty" -> {
+          use writer <- ewe.stream_response(response.new(200))
+          let result = ewe.finish_response(writer)
+          process.send(finished, result)
+          result
+        }
+        _path -> app(req)
+      }
+    })
+    |> client.handshake([frame.InitialWindowSize(200_000)])
+    |> request_response_headers(1, "/big/85535")
+    |> receive_data_bytes(65_535)
+    |> request_response_headers(3, "/big/20000")
+    |> request_response_headers(5, "/empty")
 
-  assert client.is_quiet(client)
+  assert process.receive(finished, 1000) == Ok(Ok(Nil))
+  let client =
+    client.send(client, frame.Ping(ack: False, data: <<"finished">>))
+    |> expect_data(5, 0, True)
+  let #(reply, client) = client.receive(client)
+  assert reply == frame.Ping(ack: True, data: <<"finished">>)
 
-  let #(rest, _client) =
-    client.send(client, frame.WindowUpdate(0, 10_000))
-    |> client.receive
-  let assert frame.Data(payload_length: 4465, end_stream: True, ..) = rest
-  Nil
+  client.send(client, frame.WindowUpdate(0, 40_000))
+  |> expect_data(1, 16_384, False)
+  |> expect_data(3, 16_384, False)
+  |> expect_data(1, 3616, True)
+  |> expect_data(3, 3616, True)
+  |> await_processed_frames
+  |> client.close
 }
 
-fn receive_data_bytes(client: client.Client, remaining: Int) -> client.Client {
-  case remaining {
-    0 -> client
+pub fn empty_finish_follows_queued_payload_on_the_same_stream_test() -> Nil {
+  let finished = process.new_subject()
 
-    _remaining -> {
-      let #(received, client) = client.receive(client)
-      let assert frame.Data(payload_length:, ..) = received
-      receive_data_bytes(client, remaining - payload_length)
-    }
+  let handler = fn(_req) {
+    use writer <- ewe.stream_response(response.new(200))
+    use writer <- result.try(ewe.send_chunk(writer, <<"ab">>))
+    use writer <- result.try(ewe.send_chunk(writer, <<"cd">>))
+    let result = ewe.finish_response(writer)
+    process.send(finished, result)
+    result
   }
+
+  let options =
+    ewe.Http2Options(..ewe.default_http2_options(), send_buffer_limit: 2)
+  let client =
+    client.serve_with(handler, options)
+    |> client.handshake([frame.InitialWindowSize(0)])
+    |> request_response_headers(1, "/")
+  let #(first, client) =
+    client.send(client, frame.WindowUpdate(1, 2))
+    |> client.receive
+  let assert frame.Data(data: <<"ab">>, end_stream: False, ..) = first
+  assert process.receive(finished, 1000) == Ok(Ok(Nil))
+  let #(last, client) =
+    await_processed_frames(client)
+    |> client.send(frame.WindowUpdate(1, 2))
+    |> client.receive
+  let assert frame.Data(data: <<"cd">>, end_stream: True, ..) = last
+  await_processed_frames(client) |> client.close
 }
 
-pub fn raised_initial_window_resumes_a_stalled_response_test() -> Nil {
+pub fn timed_final_write_drains_after_worker_exit_test() -> Nil {
+  let finished = process.new_subject()
+
+  let handler = fn(_req) {
+    use writer <- ewe.stream_response(response.new(200))
+    let assert connection.Http2Writer(output) = writer
+    let assert Ok(owner) = connection.parent_pid()
+    let sent = worker.write_within(output, filler(8), stream.EndStream, 20)
+    process.send(finished, #(owner, sent))
+    Ok(Nil)
+  }
+
+  let options =
+    ewe.Http2Options(..ewe.default_http2_options(), send_buffer_limit: 1)
   let client =
-    client.serve(app)
+    client.serve_with(handler, options)
+    |> client.handshake([frame.InitialWindowSize(0)])
+    |> request_response_headers(1, "/")
+  let assert Ok(#(owner, Error(stream.TimedOut))) =
+    process.receive(finished, 1000)
+  assert client.wait_until(fn() { stream_workers(owner) == [] }, 100)
+  client.send(client, frame.WindowUpdate(1, 8))
+  |> expect_data(1, 8, True)
+  |> await_processed_frames
+  |> client.close
+}
+
+pub fn empty_end_stream_needs_no_stream_credit_test() -> Nil {
+  client.serve(fn(_req) {
+    use writer <- ewe.stream_response(response.new(200))
+    ewe.finish_response(writer)
+  })
+  |> client.handshake([frame.InitialWindowSize(0)])
+  |> request_response_headers(1, "/")
+  |> expect_data(1, 0, True)
+  |> client.close
+}
+
+pub fn empty_finish_waits_for_negative_stream_credit_to_recover_test() -> Nil {
+  let started = process.new_subject()
+  let finished = process.new_subject()
+
+  let client =
+    client.serve(fn(_req) {
+      use writer <- ewe.stream_response(response.new(200))
+      use writer <- result.try(ewe.send_chunk(writer, filler(10)))
+      let release = process.new_subject()
+      process.send(started, release)
+      let assert Ok(Nil) = process.receive(release, 2000)
+      let result = ewe.finish_response(writer)
+      process.send(finished, result)
+      result
+    })
     |> client.handshake([frame.InitialWindowSize(10)])
-    |> client.get(1, "/big/30")
-  let #(_headers, client) = client.receive(client)
-  let #(_first, client) = client.receive(client)
-
-  let #(rest, _client) =
-    client.send(
-      client,
-      frame.Settings(ack: False, settings: [frame.InitialWindowSize(30)]),
+    |> request_response_headers(1, "/")
+    |> expect_data(1, 10, False)
+    |> client.send(
+      frame.Settings(ack: False, settings: [frame.InitialWindowSize(0)]),
     )
-    |> client.receive
-  let assert frame.Data(payload_length: 20, end_stream: True, ..) = rest
-  Nil
+  let #(ack, client) = client.receive_any(client)
+  assert ack == frame.Settings(ack: True, settings: [])
+  let assert Ok(release) = process.receive(started, 1000)
+  process.send(release, Nil)
+  assert process.receive(finished, 1000) == Ok(Ok(Nil))
+  await_processed_frames(client)
+  |> client.send(frame.WindowUpdate(1, 10))
+  |> await_processed_frames
+  |> client.send(frame.WindowUpdate(1, 1))
+  |> expect_data(1, 0, True)
+  |> client.close
 }
 
-pub fn end_stream_with_nonzero_content_length_is_reset_test() -> Nil {
-  connect_test_client()
-  |> client.headers(
-    1,
-    list.append(client.request_fields("POST", "/hello"), [
-      #("content-length", "3"),
-    ]),
-    True,
-  )
-  |> expect_reset(1, frame.ProtocolError)
-  Nil
-}
-
-pub fn trailers_reach_the_handler_test() -> Nil {
-  let handler = fn(request) {
-    let assert Ok(request) = ewe.read_body(request, 10_000_000)
-    let assert Ok(trailer) = request.get_header(request, "x-trailer")
-    text(200, trailer)
-  }
-
+pub fn write_after_the_response_ended_fails_at_once_test() -> Nil {
+  let parent = process.new_subject()
   let #(received, _client) =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, client.request_fields("POST", "/"), False)
-    |> client.data(1, <<"body">>, False)
-    |> client.headers(1, [#("x-trailer", "present")], True)
+    get_root(fn(_req: request.Request(ewe.Connection)) {
+      use writer <- ewe.stream_response(response.new(200))
+      let assert Ok(Nil) = ewe.finish_response(writer)
+      process.send(parent, ewe.send_chunk(writer, <<"late">>))
+      Ok(Nil)
+    })
     |> client.response(1)
+  let assert client.Response(status: 200, body: <<>>, ..) = received
 
-  let assert client.Response(status: 200, body: <<"present">>, ..) = received
-  Nil
+  assert process.receive(parent, 1000) == Ok(Error(ewe.ConnectionClosed))
 }
 
-// Header blocks and stream admission
+// Response trailers -----------------------------------------------------------
 
-fn send_request_block(
-  client: client.Client,
-  stream_id: Int,
-  block: BitArray,
-) -> client.Client {
-  client.send(client, frame.Headers(stream_id, True, True, None, block))
+pub fn trailers_follow_flow_controlled_data_test() -> Nil {
+  let finished = process.new_subject()
+
+  let client =
+    client.serve(fn(_req) {
+      let response =
+        response.new(200)
+        |> response.set_header("content-type", "application/grpc")
+      use writer <- ewe.stream_response(response)
+      use writer <- result.try(ewe.send_chunk(writer, <<"abcd">>))
+      let sent =
+        ewe.finish_with_trailers(writer, [
+          #("grpc-status", "0"),
+          #("x-meta", "one"),
+          #("x-meta", "two"),
+        ])
+      process.send(finished, sent)
+      sent
+    })
+    |> client.handshake([frame.InitialWindowSize(0)])
+    |> client.get(1, "/")
+
+  let #(initial, client) = receive_response_fields(client, False)
+  assert list.contains(initial, #(":status", "200"))
+  assert process.receive(finished, 1000) == Ok(Ok(Nil))
+  let client = await_processed_frames(client)
+  let #(first, client) =
+    client.send(client, frame.WindowUpdate(1, 2)) |> client.receive
+  assert first == frame.Data(1, False, <<"ab">>, 2)
+  let #(last, client) =
+    client.send(client, frame.WindowUpdate(1, 2)) |> client.receive
+  assert last == frame.Data(1, False, <<"cd">>, 2)
+  let #(fields, client) = receive_response_fields(client, True)
+  assert fields
+    == [#("grpc-status", "0"), #("x-meta", "one"), #("x-meta", "two")]
+  client.close(client)
 }
 
-fn table_size_client(limit: Int) -> client.Client {
-  connect_test_client_with_options(
-    ewe.Http2Options(..ewe.default_http2_options(), header_table_size: limit),
-  )
+pub fn trailers_without_data_need_no_window_credit_test() -> Nil {
+  let client =
+    client.serve(fn(_req) {
+      use writer <- ewe.stream_response(response.new(200))
+      ewe.finish_with_trailers(writer, [
+        #(":status", "400"),
+        #("content-length", "42"),
+        #("connection", "close"),
+        #("grpc-status", "13"),
+        #("grpc-message", "Internal%20error"),
+      ])
+    })
+    |> client.handshake([frame.InitialWindowSize(0)])
+    |> client.get(1, "/")
+
+  let #(_initial, client) = receive_response_fields(client, False)
+  let #(fields, client) = receive_response_fields(client, True)
+  assert fields
+    == [#("grpc-status", "13"), #("grpc-message", "Internal%20error")]
+  client.close(client)
 }
+
+pub fn unsafe_trailers_reset_only_the_affected_stream_test() -> Nil {
+  let finished = process.new_subject()
+
+  let client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      case req.path {
+        "/unsafe" -> {
+          use writer <- ewe.stream_response(response.new(200))
+          let sent =
+            ewe.finish_with_trailers(writer, [
+              #("x-first", "ok"),
+              #("x-test", "a\r\nb"),
+            ])
+          process.send(finished, sent)
+          sent
+        }
+        _path -> app(req)
+      }
+    })
+    |> client.handshake([])
+    |> client.get(1, "/unsafe")
+
+  let #(_initial, client) = receive_response_fields(client, False)
+  let client = expect_reset(client, 1, frame.InternalError)
+  assert process.receive(finished, 1000) == Ok(Error(ewe.StreamReset))
+  let #(received, client) =
+    client.get(client, 3, "/hello") |> client.response(3)
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
+}
+
+pub fn large_trailers_span_a_single_header_block_test() -> Nil {
+  let trailers = [#("x-large", string.repeat("~", 20_000))]
+  let client =
+    client.serve(fn(_request) {
+      use writer <- ewe.stream_response(response.new(200))
+      ewe.finish_with_trailers(writer, trailers)
+    })
+    |> client.handshake([])
+    |> client.get(1, "/")
+
+  let #(_initial, client) = receive_response_fields(client, False)
+  let assert #(
+    frame.Headers(
+      stream_id: 1,
+      end_stream: True,
+      end_headers: False,
+      fragment:,
+      ..,
+    ),
+    client,
+  ) = client.receive(client)
+  let #(fields, client) = client.decode_block(client, [fragment], False)
+  assert fields == trailers
+  client.close(client)
+}
+
+// HPACK table updates ---------------------------------------------------------
 
 pub fn later_table_update_cannot_hide_an_excessive_size_test() -> Nil {
   let client = table_size_client(128)
@@ -1181,6 +1109,7 @@ pub fn decoder_table_limit_changes_on_settings_ack_test() -> Nil {
     )
     |> client.connect
     |> client.send(frame.Settings(ack: False, settings: []))
+
   let #(block, client) =
     client.encode_fields(client, client.request_fields("GET", "/hello"))
   let update = alpacki.encode_table_size_update(4096)
@@ -1211,6 +1140,14 @@ pub fn table_update_after_a_field_is_a_compression_error_test() -> Nil {
   |> expect_goaway(frame.CompressionError)
 }
 
+fn table_size_client(limit: Int) -> client.Client {
+  connect_test_client_with_options(
+    ewe.Http2Options(..ewe.default_http2_options(), header_table_size: limit),
+  )
+}
+
+// Header block limits ---------------------------------------------------------
+
 pub fn compressed_block_limit_counts_all_fragments_test() -> Nil {
   let client =
     connect_test_client_with_options(
@@ -1228,8 +1165,10 @@ pub fn decoded_limit_includes_each_indexed_field_test() -> Nil {
       max_header_block_bytes: 6,
       max_header_list_size: Some(166),
     )
+
   let handler = fn(_req) { text(200, "ok") }
   let block = <<0x82, 0x86, 0x84, 0x01, 1, "a":utf8>>
+
   let #(received, client) =
     client.serve_with(handler, options)
     |> client.handshake([])
@@ -1247,39 +1186,6 @@ pub fn decoded_limit_includes_each_indexed_field_test() -> Nil {
     |> send_request_block(1, block)
     |> client.response(1)
   let assert client.Response(status: 431, ..) = received
-  Nil
-}
-
-fn limited_header_client() -> client.Client {
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    case req.path {
-      "/hang" -> app(req)
-      _path -> {
-        let assert Ok(value) = request.get_header(req, "x-id")
-        text(200, value)
-      }
-    }
-  }
-  client.serve_with(
-    handler,
-    ewe.Http2Options(
-      ..ewe.default_http2_options(),
-      max_header_list_size: Some(220),
-    ),
-  )
-  |> client.handshake([])
-}
-
-fn oversized_fields() -> List(#(String, String)) {
-  [#("x-big", string.repeat("a", 300)), #("x-id", "next")]
-}
-
-fn expect_latest_dynamic_field(client: client.Client) -> Nil {
-  let block = <<0x82, 0x86, 0x84, 0x01, 1, "a":utf8, 0xBE>>
-  let #(received, _client) =
-    send_request_block(client, 3, block)
-    |> client.response(3)
-  let assert client.Response(status: 200, body: <<"next">>, ..) = received
   Nil
 }
 
@@ -1317,6 +1223,7 @@ pub fn discarded_field_block_still_updates_hpack_test() -> Nil {
       client.request_fields("GET", "/hang"),
       True,
     )
+
   let client = client.headers(client, 1, [#("x-indexed", "value")], True)
   let client = expect_reset(client, 1, frame.StreamClosed)
 
@@ -1335,166 +1242,49 @@ pub fn discarded_field_block_still_updates_hpack_test() -> Nil {
   Nil
 }
 
-pub fn streams_beyond_the_limit_are_refused_test() -> Nil {
-  connect_test_client_with_options(
-    ewe.Http2Options(
-      ..ewe.default_http2_options(),
-      max_concurrent_streams: Some(2),
-    ),
-  )
-  |> client.get(1, "/hang")
-  |> client.get(3, "/hang")
-  |> client.get(5, "/hang")
-  |> expect_reset(5, frame.RefusedStream)
-  Nil
-}
-
-@external(erlang, "ewe_test_ffi", "stream_workers")
-fn stream_workers(owner: process.Pid) -> List(process.Pid)
-
-type WorkerCounts {
-  WorkerCounts(specs: Int, active: Int, supervisors: Int, workers: Int)
-}
-
-@external(erlang, "ewe_test_ffi", "worker_counts")
-fn worker_counts(owner: process.Pid) -> WorkerCounts
-
-type SupervisorCall {
-  StartChild
-  TerminateChild(process.Pid)
-  RestartChild(process.Pid)
-  DeleteChild(process.Pid)
-  Unsupported
-}
-
-type SupervisorError {
-  StartChildDisabled
-  NotFound
-}
-
-@external(erlang, "ewe_test_ffi", "supervisor_call")
-fn supervisor_call(
-  owner: process.Pid,
-  call: SupervisorCall,
-) -> Result(dynamic.Dynamic, SupervisorError)
-
-@external(erlang, "ewe_test_ffi", "send_malformed_call")
-fn send_malformed_call(owner: process.Pid) -> Nil
-
-@external(erlang, "sys", "get_state")
-fn system_state(owner: process.Pid, timeout: Int) -> dynamic.Dynamic
-
-fn connect_with_running_worker() -> #(client.Client, process.Pid, process.Pid) {
-  let started = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    let assert Ok(owner) = connection.parent_pid()
-    process.send(started, #(owner, process.self()))
-    app(req)
-  }
-  let client =
-    client.serve(handler) |> client.handshake([]) |> client.get(1, "/hang")
-  let assert Ok(#(owner, worker)) = process.receive(started, 1000)
-
-  #(client, owner, worker)
-}
-
-pub fn supervisor_rejects_external_worker_management_test() -> Nil {
-  let #(client, owner, worker) = connect_with_running_worker()
-  assert supervisor_call(owner, StartChild) == Error(StartChildDisabled)
-  assert supervisor_call(owner, TerminateChild(worker)) == Error(NotFound)
-  assert supervisor_call(owner, RestartChild(worker)) == Error(NotFound)
-  assert supervisor_call(owner, DeleteChild(worker)) == Error(NotFound)
-  assert supervisor_call(owner, Unsupported) == Error(NotFound)
-  assert stream_workers(owner) == [worker]
-  client.close(client)
-}
-
-pub fn malformed_supervisor_call_preserves_system_and_http_requests_test() -> Nil {
-  let #(client, owner, _worker) = connect_with_running_worker()
-  send_malformed_call(owner)
-  let _state = system_state(owner, 1000)
-  let #(received, client) =
-    client.get(client, 3, "/hello") |> client.response(3)
-  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
-  client.close(client)
-}
-
-pub fn supervisor_tracks_workers_until_exit_test() -> Nil {
-  let started = process.new_subject()
-  let stopping = process.new_subject()
+fn limited_header_client() -> client.Client {
   let handler = fn(req: request.Request(ewe.Connection)) {
     case req.path {
-      "/hang" -> {
-        process.trap_exits(True)
-        let assert Ok(owner) = connection.parent_pid()
-        let release = process.new_subject()
-        process.send(started, #(owner, process.self(), release))
-        let exits =
-          process.new_selector()
-          |> process.select_trapped_exits(fn(exit) { exit })
-        let assert Ok(process.ExitMessage(pid:, ..)) =
-          process.selector_receive(exits, 2000)
-        assert pid == owner
-        process.send(stopping, Nil)
-        let assert Ok(Nil) = process.receive(release, 2000)
-        text(200, "")
+      "/hang" -> app(req)
+      _path -> {
+        let assert Ok(value) = request.get_header(req, "x-id")
+        text(200, value)
       }
-      _path -> app(req)
     }
   }
 
-  let client =
-    client.serve(handler) |> client.handshake([]) |> client.get(1, "/hang")
-  let assert Ok(#(owner, worker, release)) = process.receive(started, 1000)
-  assert stream_workers(owner) == [worker]
-  assert worker_counts(owner)
-    == WorkerCounts(specs: 1, active: 1, supervisors: 0, workers: 1)
-
-  let client = client.send(client, frame.RstStream(1, frame.Cancel))
-  let assert Ok(Nil) = process.receive(stopping, 1000)
-  assert stream_workers(owner) == [worker]
-  assert worker_counts(owner)
-    == WorkerCounts(specs: 1, active: 1, supervisors: 0, workers: 1)
-
-  process.send(release, Nil)
-  assert client.wait_until(fn() { stream_workers(owner) == [] }, 100)
-  assert worker_counts(owner)
-    == WorkerCounts(specs: 1, active: 0, supervisors: 0, workers: 0)
-  let #(received, client) =
-    client.get(client, 3, "/hello") |> client.response(3)
-  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
-  client.close(client)
+  client.serve_with(
+    handler,
+    ewe.Http2Options(
+      ..ewe.default_http2_options(),
+      max_header_list_size: Some(220),
+    ),
+  )
+  |> client.handshake([])
 }
 
-pub fn handlers_still_stopping_count_toward_the_limit_test() -> Nil {
-  let parent = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    process.trap_exits(True)
-    let release = process.new_subject()
-    process.send(parent, release)
-    let assert Ok(Nil) = process.receive(release, 2000)
-    app(req)
-  }
-
-  let client =
-    client.serve_with(
-      handler,
-      ewe.Http2Options(
-        ..ewe.default_http2_options(),
-        max_concurrent_streams: Some(1),
-      ),
-    )
-    |> client.handshake([])
-    |> client.get(1, "/hello")
-  let assert Ok(release) = process.receive(parent, 1000)
-
-  let _client =
-    client.send(client, frame.RstStream(1, frame.Cancel))
-    |> client.get(3, "/hello")
-    |> expect_reset(3, frame.RefusedStream)
-
-  process.send(release, Nil)
+fn oversized_fields() -> List(#(String, String)) {
+  [#("x-big", string.repeat("a", 300)), #("x-id", "next")]
 }
+
+fn expect_latest_dynamic_field(client: client.Client) -> Nil {
+  let block = <<0x82, 0x86, 0x84, 0x01, 1, "a":utf8, 0xBE>>
+  let #(received, _client) =
+    send_request_block(client, 3, block)
+    |> client.response(3)
+  let assert client.Response(status: 200, body: <<"next">>, ..) = received
+  Nil
+}
+
+fn send_request_block(
+  client: client.Client,
+  stream_id: Int,
+  block: BitArray,
+) -> client.Client {
+  client.send(client, frame.Headers(stream_id, True, True, None, block))
+}
+
+// CONTINUATION frames ---------------------------------------------------------
 
 pub fn priority_interrupting_field_block_is_protocol_error_test() -> Nil {
   expect_interrupted_field_block(frame.Priority(1, 0))
@@ -1552,17 +1342,19 @@ pub fn continuation_flood_is_enhance_your_calm_test() -> Nil {
   |> expect_goaway(frame.EnhanceYourCalm)
 }
 
-pub fn protocol_is_refused_when_not_advertised_test() -> Nil {
-  let _client =
-    connect_test_client_with_options(
-      ewe.Http2Options(..ewe.default_http2_options(), websocket: False),
-    )
-    |> client.headers(
-      1,
-      [#(":protocol", "websocket"), ..client.request_fields("CONNECT", "/")],
-      True,
-    )
-    |> expect_reset(1, frame.ProtocolError)
+// Stream admission ------------------------------------------------------------
+
+pub fn streams_beyond_the_limit_are_refused_test() -> Nil {
+  connect_test_client_with_options(
+    ewe.Http2Options(
+      ..ewe.default_http2_options(),
+      max_concurrent_streams: Some(2),
+    ),
+  )
+  |> client.get(1, "/hang")
+  |> client.get(3, "/hang")
+  |> client.get(5, "/hang")
+  |> expect_reset(5, frame.RefusedStream)
   Nil
 }
 
@@ -1607,17 +1399,160 @@ pub fn oversized_request_beyond_the_stream_limit_is_refused_test() -> Nil {
   Nil
 }
 
-// Resets and shutdown
+pub fn handlers_still_stopping_count_toward_the_limit_test() -> Nil {
+  let parent = process.new_subject()
 
-fn reset_hanging(
-  client: client.Client,
-  stream_ids: List(Int),
-) -> client.Client {
-  use client, stream_id <- list.fold(stream_ids, client)
+  let handler = fn(req: request.Request(ewe.Connection)) {
+    process.trap_exits(True)
+    let release = process.new_subject()
+    process.send(parent, release)
+    let assert Ok(Nil) = process.receive(release, 2000)
+    app(req)
+  }
 
-  client.get(client, stream_id, "/hang")
-  |> client.send(frame.RstStream(stream_id, frame.Cancel))
+  let client =
+    client.serve_with(
+      handler,
+      ewe.Http2Options(
+        ..ewe.default_http2_options(),
+        max_concurrent_streams: Some(1),
+      ),
+    )
+    |> client.handshake([])
+    |> client.get(1, "/hello")
+  let assert Ok(release) = process.receive(parent, 1000)
+
+  let _client =
+    client.send(client, frame.RstStream(1, frame.Cancel))
+    |> client.get(3, "/hello")
+    |> expect_reset(3, frame.RefusedStream)
+
+  process.send(release, Nil)
 }
+
+// Worker supervision ----------------------------------------------------------
+
+type SupervisorCall {
+  StartChild
+  TerminateChild(process.Pid)
+  RestartChild(process.Pid)
+  DeleteChild(process.Pid)
+  Unsupported
+}
+
+type SupervisorError {
+  StartChildDisabled
+  NotFound
+}
+
+pub fn supervisor_rejects_external_worker_management_test() -> Nil {
+  let #(client, owner, worker) = connect_with_running_worker()
+  assert supervisor_call(owner, StartChild) == Error(StartChildDisabled)
+  assert supervisor_call(owner, TerminateChild(worker)) == Error(NotFound)
+  assert supervisor_call(owner, RestartChild(worker)) == Error(NotFound)
+  assert supervisor_call(owner, DeleteChild(worker)) == Error(NotFound)
+  assert supervisor_call(owner, Unsupported) == Error(NotFound)
+  assert stream_workers(owner) == [worker]
+  client.close(client)
+}
+
+pub fn malformed_supervisor_call_preserves_system_and_http_requests_test() -> Nil {
+  let #(client, owner, _worker) = connect_with_running_worker()
+  send_malformed_call(owner)
+  let _state = system_state(owner, 1000)
+  let #(received, client) =
+    client.get(client, 3, "/hello") |> client.response(3)
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
+}
+
+type WorkerCounts {
+  WorkerCounts(specs: Int, active: Int, supervisors: Int, workers: Int)
+}
+
+pub fn supervisor_tracks_workers_until_exit_test() -> Nil {
+  let started = process.new_subject()
+  let stopping = process.new_subject()
+
+  let client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      case req.path {
+        "/hang" -> {
+          process.trap_exits(True)
+          let assert Ok(owner) = connection.parent_pid()
+          let release = process.new_subject()
+          process.send(started, #(owner, process.self(), release))
+          let exits =
+            process.new_selector()
+            |> process.select_trapped_exits(fn(exit) { exit })
+          let assert Ok(process.ExitMessage(pid:, ..)) =
+            process.selector_receive(exits, 2000)
+          assert pid == owner
+          process.send(stopping, Nil)
+          let assert Ok(Nil) = process.receive(release, 2000)
+          text(200, "")
+        }
+        _path -> app(req)
+      }
+    })
+    |> client.handshake([])
+    |> client.get(1, "/hang")
+  let assert Ok(#(owner, worker, release)) = process.receive(started, 1000)
+  assert stream_workers(owner) == [worker]
+  assert worker_counts(owner)
+    == WorkerCounts(specs: 1, active: 1, supervisors: 0, workers: 1)
+
+  let client = client.send(client, frame.RstStream(1, frame.Cancel))
+  let assert Ok(Nil) = process.receive(stopping, 1000)
+  assert stream_workers(owner) == [worker]
+  assert worker_counts(owner)
+    == WorkerCounts(specs: 1, active: 1, supervisors: 0, workers: 1)
+
+  process.send(release, Nil)
+  assert client.wait_until(fn() { stream_workers(owner) == [] }, 100)
+  assert worker_counts(owner)
+    == WorkerCounts(specs: 1, active: 0, supervisors: 0, workers: 0)
+  let #(received, client) =
+    client.get(client, 3, "/hello") |> client.response(3)
+  let assert client.Response(status: 200, body: <<"hello">>, ..) = received
+  client.close(client)
+}
+
+fn connect_with_running_worker() -> #(client.Client, process.Pid, process.Pid) {
+  let started = process.new_subject()
+
+  let client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      let assert Ok(owner) = connection.parent_pid()
+      process.send(started, #(owner, process.self()))
+      app(req)
+    })
+    |> client.handshake([])
+    |> client.get(1, "/hang")
+  let assert Ok(#(owner, worker)) = process.receive(started, 1000)
+
+  #(client, owner, worker)
+}
+
+@external(erlang, "ewe_test_ffi", "stream_workers")
+fn stream_workers(owner: process.Pid) -> List(process.Pid)
+
+@external(erlang, "ewe_test_ffi", "worker_counts")
+fn worker_counts(owner: process.Pid) -> WorkerCounts
+
+@external(erlang, "ewe_test_ffi", "supervisor_call")
+fn supervisor_call(
+  owner: process.Pid,
+  call: SupervisorCall,
+) -> Result(dynamic.Dynamic, SupervisorError)
+
+@external(erlang, "ewe_test_ffi", "send_malformed_call")
+fn send_malformed_call(owner: process.Pid) -> Nil
+
+@external(erlang, "sys", "get_state")
+fn system_state(owner: process.Pid, timeout: Int) -> dynamic.Dynamic
+
+// Reset limits ----------------------------------------------------------------
 
 pub fn rapid_client_resets_are_enhance_your_calm_test() -> Nil {
   connect_test_client_with_options(
@@ -1696,15 +1631,26 @@ pub fn provoked_server_resets_are_enhance_your_calm_test() -> Nil {
   |> expect_goaway(frame.EnhanceYourCalm)
 }
 
+fn reset_hanging(
+  client: client.Client,
+  stream_ids: List(Int),
+) -> client.Client {
+  use client, stream_id <- list.fold(stream_ids, client)
+
+  client.get(client, stream_id, "/hang")
+  |> client.send(frame.RstStream(stream_id, frame.Cancel))
+}
+
+// Stream cancellation ---------------------------------------------------------
+
 pub fn reset_kills_a_handler_that_does_not_stream_test() -> Nil {
   let parent = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    process.send(parent, process.self())
-    app(req)
-  }
 
   let client =
-    client.serve(handler)
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      process.send(parent, process.self())
+      app(req)
+    })
     |> client.handshake([])
     |> client.get(1, "/hang")
   let assert Ok(pid) = process.receive(parent, 1000)
@@ -1716,6 +1662,7 @@ pub fn reset_kills_a_handler_that_does_not_stream_test() -> Nil {
 pub fn sse_ends_on_reset_during_a_blocked_write_test() -> Nil {
   let writing = process.new_subject()
   let closed = process.new_subject()
+
   let handler = fn(_req: request.Request(ewe.Connection)) {
     ewe.sse(
       response.new(200),
@@ -1750,19 +1697,18 @@ pub fn sse_ends_on_reset_during_a_blocked_write_test() -> Nil {
 pub fn streaming_writer_learns_of_reset_test() -> Nil {
   let parent = process.new_subject()
   let outcome = process.new_subject()
-  let handler = fn(_req: request.Request(ewe.Connection)) {
-    use writer <- ewe.stream_response(response.new(200))
-    use writer <- result.try(ewe.send_chunk(writer, <<"a">>))
-    let resume = process.new_subject()
-    process.send(parent, resume)
-    let assert Ok(Nil) = process.receive(resume, 2000)
-    let sent = ewe.send_chunk(writer, <<"b">>)
-    process.send(outcome, result.replace(sent, Nil))
-    Ok(Nil)
-  }
 
   let client =
-    client.serve(handler)
+    client.serve(fn(_req: request.Request(ewe.Connection)) {
+      use writer <- ewe.stream_response(response.new(200))
+      use writer <- result.try(ewe.send_chunk(writer, <<"a">>))
+      let resume = process.new_subject()
+      process.send(parent, resume)
+      let assert Ok(Nil) = process.receive(resume, 2000)
+      let sent = ewe.send_chunk(writer, <<"b">>)
+      process.send(outcome, result.replace(sent, Nil))
+      Ok(Nil)
+    })
     |> client.handshake([])
     |> client.get(1, "/")
   let assert Ok(resume) = process.receive(parent, 1000)
@@ -1777,6 +1723,8 @@ pub fn streaming_writer_learns_of_reset_test() -> Nil {
 
   assert process.receive(outcome, 1000) == Ok(Error(ewe.StreamReset))
 }
+
+// GOAWAY and idle timeout -----------------------------------------------------
 
 pub fn client_goaway_is_answered_and_closes_the_connection_test() -> Nil {
   let #(received, client) =
@@ -1794,6 +1742,7 @@ pub fn client_goaway_lets_a_flow_control_stalled_stream_finish_test() -> Nil {
     client.serve(app)
     |> client.handshake([frame.InitialWindowSize(0)])
     |> client.get(1, "/big/100")
+
   let #(headers, client) = client.receive(client)
   let assert frame.Headers(stream_id: 1, end_stream: False, ..) = headers
 
@@ -1810,6 +1759,15 @@ pub fn client_goaway_lets_a_flow_control_stalled_stream_finish_test() -> Nil {
   assert client.is_closed(client)
 }
 
+pub fn goaway_error_from_client_closes_at_once_test() -> Nil {
+  let client =
+    connect_test_client()
+    |> client.get(1, "/hang")
+    |> client.send(frame.Goaway(0, frame.InternalError, <<>>))
+
+  assert client.is_closed(client)
+}
+
 pub fn idle_connection_is_sent_goaway_test() -> Nil {
   connect_test_client_with_options(
     ewe.Http2Options(..ewe.default_http2_options(), idle_timeout: 50),
@@ -1817,15 +1775,16 @@ pub fn idle_connection_is_sent_goaway_test() -> Nil {
   |> expect_goaway(frame.NoError)
 }
 
+// Disconnects and server shutdown ---------------------------------------------
+
 pub fn closing_the_socket_stops_a_running_handler_test() -> Nil {
   let parent = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    process.send(parent, process.self())
-    app(req)
-  }
 
   let client =
-    client.serve(handler)
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      process.send(parent, process.self())
+      app(req)
+    })
     |> client.handshake([])
     |> client.get(1, "/hang")
   let assert Ok(pid) = process.receive(parent, 1000)
@@ -1834,36 +1793,30 @@ pub fn closing_the_socket_stops_a_running_handler_test() -> Nil {
   assert client.wait_until(fn() { !process.is_alive(pid) }, 50)
 }
 
-fn monitor_exit(pid: process.Pid) -> process.Selector(process.ExitReason) {
-  process.new_selector()
-  |> process.select_specific_monitor(process.monitor(pid), fn(down) {
-    let assert process.ProcessDown(reason:, ..) = down
-    reason
-  })
-}
-
 pub fn disconnect_waits_for_sse_cleanup_test() -> Nil {
   let started = process.new_subject()
   let cleanup_started = process.new_subject()
-  let handler = fn(_req: request.Request(ewe.Connection)) {
-    ewe.sse(
-      response.new(200),
-      on_init: fn(_conn, selector) {
-        let assert Ok(owner) = connection.parent_pid()
-        process.send(started, #(owner, process.self()))
-        #(Nil, selector)
-      },
-      handler: fn(_conn, _state, _message) { ewe.continue(Nil) },
-      on_close: fn(_state) {
-        let release = process.new_subject()
-        process.send(cleanup_started, release)
-        let assert Ok(Nil) = process.receive(release, 1000)
-        Nil
-      },
-    )
-  }
+
   let client =
-    client.serve(handler) |> client.handshake([]) |> client.get(1, "/")
+    client.serve(fn(_req: request.Request(ewe.Connection)) {
+      ewe.sse(
+        response.new(200),
+        on_init: fn(_conn, selector) {
+          let assert Ok(owner) = connection.parent_pid()
+          process.send(started, #(owner, process.self()))
+          #(Nil, selector)
+        },
+        handler: fn(_conn, _state, _message) { ewe.continue(Nil) },
+        on_close: fn(_state) {
+          let release = process.new_subject()
+          process.send(cleanup_started, release)
+          let assert Ok(Nil) = process.receive(release, 1000)
+          Nil
+        },
+      )
+    })
+    |> client.handshake([])
+    |> client.get(1, "/")
   let assert Ok(#(owner, worker)) = process.receive(started, 1000)
   let owner_exit = monitor_exit(owner)
   let worker_exit = monitor_exit(worker)
@@ -1877,8 +1830,7 @@ pub fn disconnect_waits_for_sse_cleanup_test() -> Nil {
   assert process.receive(cleanup_started, 0) == Error(Nil)
 }
 
-@external(erlang, "gen_server", "stop")
-fn stop_server(pid: process.Pid) -> dynamic.Dynamic
+const shutdown_timeout_ms = 1000
 
 pub fn disconnect_stops_blocked_streaming_workers_test() -> Nil {
   expect_blocked_workers_killed(fn(_server, client) { client.close(client) })
@@ -1911,6 +1863,7 @@ pub fn server_shutdown_bounds_a_client_initiated_drain_test() -> Nil {
 
 pub fn server_shutdown_finishes_sse_after_client_goaway_test() -> Nil {
   let ready = process.new_subject()
+
   let handler = fn(_req: request.Request(ewe.Connection)) {
     ewe.sse(
       response.new(200),
@@ -1922,6 +1875,7 @@ pub fn server_shutdown_finishes_sse_after_client_goaway_test() -> Nil {
       on_close: fn(_state) { Nil },
     )
   }
+
   let #(server, client) = start_shutdown_client(handler)
   let #(headers, client) = client.get(client, 1, "/") |> client.receive
   let assert frame.Headers(stream_id: 1, end_stream: False, ..) = headers
@@ -1936,8 +1890,6 @@ pub fn server_shutdown_finishes_sse_after_client_goaway_test() -> Nil {
   assert last == frame.Data(1, True, <<>>, 0)
   assert client.is_closed(client)
 }
-
-const shutdown_timeout_ms = 1000
 
 fn start_shutdown_client(
   handler: fn(request.Request(ewe.Connection)) -> response.Response(ewe.Body),
@@ -1958,6 +1910,7 @@ fn expect_blocked_workers_killed(
   stop: fn(process.Pid, client.Client) -> Nil,
 ) -> Nil {
   let started = process.new_subject()
+
   let handler = fn(_req: request.Request(ewe.Connection)) {
     use _writer <- ewe.stream_response(response.new(200))
     process.send(started, process.self())
@@ -1991,16 +1944,18 @@ fn expect_killed_by(
   assert process.selector_receive(exit, remaining) == Ok(process.Killed)
 }
 
-pub fn goaway_error_from_client_closes_at_once_test() -> Nil {
-  let client =
-    connect_test_client()
-    |> client.get(1, "/hang")
-    |> client.send(frame.Goaway(0, frame.InternalError, <<>>))
-
-  assert client.is_closed(client)
+fn monitor_exit(pid: process.Pid) -> process.Selector(process.ExitReason) {
+  process.new_selector()
+  |> process.select_specific_monitor(process.monitor(pid), fn(down) {
+    let assert process.ProcessDown(reason:, ..) = down
+    reason
+  })
 }
 
-// Outbound frames and files
+@external(erlang, "gen_server", "stop")
+fn stop_server(pid: process.Pid) -> dynamic.Dynamic
+
+// Outbound frame sizes --------------------------------------------------------
 
 pub fn response_body_respects_peer_max_frame_size_test() -> Nil {
   let client = connect_test_client() |> client.get(1, "/big/40000")
@@ -2016,14 +1971,15 @@ pub fn response_body_respects_peer_max_frame_size_test() -> Nil {
 
 pub fn large_response_field_block_continues_in_continuation_test() -> Nil {
   let field_value = string.repeat("~", 20_000)
-  let handler = fn(_request) {
-    response.new(200)
-    |> response.set_header("x-large", field_value)
-    |> response.set_body(ewe.Empty)
-  }
-
   let client =
-    client.serve(handler) |> client.handshake([]) |> client.get(1, "/")
+    client.serve(fn(_request) {
+      response.new(200)
+      |> response.set_header("x-large", field_value)
+      |> response.set_body(ewe.Empty)
+    })
+    |> client.handshake([])
+    |> client.get(1, "/")
+
   let #(headers, client) = client.receive(client)
   let #(continuation, _client) = client.receive_any(client)
 
@@ -2047,36 +2003,9 @@ pub fn large_response_field_block_continues_in_continuation_test() -> Nil {
   assert list.key_find(fields, <<"x-large">>) == Ok(expected_value)
 }
 
+// File responses --------------------------------------------------------------
+
 const served_file = "build/ewe_http2_served_file.bin"
-
-@external(erlang, "ewe_http2_client_ffi", "write_file")
-fn write_file(path: String, data: BitArray) -> Nil
-
-fn serve_file() -> Int {
-  let handler = fn(request: request.Request(ewe.Connection)) {
-    let assert Ok(body) =
-      ewe.file(request.body, served_file, offset: None, limit: None)
-    response.set_body(response.new(200), body)
-  }
-
-  client.serve_with(
-    handler,
-    ewe.Http2Options(..ewe.default_http2_options(), file_read_threshold: 0),
-  )
-}
-
-fn write_served_file() -> BitArray {
-  let data = countdown_pattern(100_000, <<>>)
-  write_file(served_file, data)
-  data
-}
-
-fn countdown_pattern(size: Int, acc: BitArray) -> BitArray {
-  case size {
-    0 -> acc
-    _size -> countdown_pattern(size - 1, <<acc:bits, { size % 251 }>>)
-  }
-}
 
 pub fn file_body_is_preserved_across_small_frames_test() -> Nil {
   let data = write_served_file()
@@ -2103,13 +2032,44 @@ pub fn file_body_fits_in_one_data_frame_with_a_large_peer_limit_test() -> Nil {
     ])
     |> client.send(frame.WindowUpdate(0, 1_048_576))
     |> client.get(1, "/file")
+
   let #(_headers, client) = client.receive(client)
   let #(received, _client) = client.receive(client)
 
   assert received == frame.Data(1, True, data, 100_000)
 }
 
-// Response handling and streaming
+fn serve_file() -> Int {
+  let handler = fn(request: request.Request(ewe.Connection)) {
+    let assert Ok(body) =
+      ewe.file(request.body, served_file, offset: None, limit: None)
+
+    response.set_body(response.new(200), body)
+  }
+
+  client.serve_with(
+    handler,
+    ewe.Http2Options(..ewe.default_http2_options(), file_read_threshold: 0),
+  )
+}
+
+fn write_served_file() -> BitArray {
+  let data = countdown_pattern(100_000, <<>>)
+  write_file(served_file, data)
+  data
+}
+
+fn countdown_pattern(size: Int, acc: BitArray) -> BitArray {
+  case size {
+    0 -> acc
+    _size -> countdown_pattern(size - 1, <<acc:bits, { size % 251 }>>)
+  }
+}
+
+@external(erlang, "ewe_http2_client_ffi", "write_file")
+fn write_file(path: String, data: BitArray) -> Nil
+
+// Response handling -----------------------------------------------------------
 
 pub fn get_returns_the_handler_body_and_response_headers_test() -> Nil {
   let #(received, _client) =
@@ -2128,6 +2088,7 @@ pub fn early_response_asks_the_client_to_stop_sending_test() -> Nil {
   let client =
     connect_test_client()
     |> client.headers(1, client.request_fields("POST", "/hello"), False)
+
   let #(received, client) = client.response(client, 1)
   let assert client.Response(status: 200, ..) = received
 
@@ -2139,40 +2100,28 @@ pub fn early_response_asks_the_client_to_stop_sending_test() -> Nil {
 }
 
 pub fn informational_final_status_is_internal_error_test() -> Nil {
-  let handler = fn(_request) { text(103, "") }
-
-  client.serve(handler)
-  |> client.handshake([])
-  |> client.get(1, "/")
+  get_root(fn(_request) { text(103, "") })
   |> expect_reset(1, frame.InternalError)
   Nil
 }
 
 pub fn streamed_out_of_range_status_is_internal_error_test() -> Nil {
-  let handler = fn(_request) {
+  get_root(fn(_request) {
     use writer <- ewe.stream_response(response.new(600))
     ewe.finish_chunk(writer, <<"never sent">>)
-  }
-
-  client.serve(handler)
-  |> client.handshake([])
-  |> client.get(1, "/")
+  })
   |> expect_reset(1, frame.InternalError)
   Nil
 }
 
 pub fn streamed_response_joins_chunks_without_content_length_test() -> Nil {
-  let handler = fn(_request) {
-    use writer <- ewe.stream_response(response.new(200))
-    use writer <- result.try(ewe.send_chunk(writer, <<"a">>))
-    use writer <- result.try(ewe.send_chunk(writer, <<"b">>))
-    ewe.finish_chunk(writer, <<"c">>)
-  }
-
   let #(received, _client) =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.get(1, "/")
+    get_root(fn(_request) {
+      use writer <- ewe.stream_response(response.new(200))
+      use writer <- result.try(ewe.send_chunk(writer, <<"a">>))
+      use writer <- result.try(ewe.send_chunk(writer, <<"b">>))
+      ewe.finish_chunk(writer, <<"c">>)
+    })
     |> client.response(1)
 
   let assert client.Response(status: 200, headers:, body: <<"abc">>) = received
@@ -2181,14 +2130,10 @@ pub fn streamed_response_joins_chunks_without_content_length_test() -> Nil {
 }
 
 pub fn unsafe_response_header_is_answered_with_500_test() -> Nil {
-  let handler = fn(_request) {
-    response.set_header(text(200, ""), "x-a", "a\r\nb")
-  }
-
   let #(received, _client) =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.get(1, "/")
+    get_root(fn(_request) {
+      response.set_header(text(200, ""), "x-a", "a\r\nb")
+    })
     |> client.response(1)
 
   let assert client.Response(status: 500, headers:, ..) = received
@@ -2197,16 +2142,12 @@ pub fn unsafe_response_header_is_answered_with_500_test() -> Nil {
 }
 
 pub fn unsafe_streamed_response_header_resets_the_stream_test() -> Nil {
-  let handler = fn(_request) {
+  get_root(fn(_request) {
     let response = response.set_header(response.new(200), "x-a", "a\r\nb")
 
     use writer <- ewe.stream_response(response)
     ewe.finish_chunk(writer, <<"never sent">>)
-  }
-
-  client.serve(handler)
-  |> client.handshake([])
-  |> client.get(1, "/")
+  })
   |> expect_reset(1, frame.InternalError)
   Nil
 }
@@ -2225,6 +2166,33 @@ pub fn handler_crash_is_answered_with_on_crash_test() -> Nil {
   Nil
 }
 
+pub fn handler_reads_the_request_after_responding_test() -> Nil {
+  let parent = process.new_subject()
+
+  let client =
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      use writer <- ewe.stream_response(response.new(200))
+      let assert Ok(Nil) = ewe.finish_response(writer)
+      process.send(
+        parent,
+        ewe.read_body(req, 100) |> result.map(fn(req) { req.body }),
+      )
+      Ok(Nil)
+    })
+    |> client.handshake([])
+    |> client.headers(1, expect_fields("100-continue"), False)
+
+  let #(received, client) = client.response(client, 1)
+  let assert client.Response(status: 200, ..) = received
+
+  assert client.is_quiet(client)
+  let _client = client.data(client, 1, <<"late body">>, True)
+
+  assert process.receive(parent, 1000) == Ok(Ok(<<"late body">>))
+}
+
+// Responses without a body ----------------------------------------------------
+
 pub fn head_response_has_length_but_no_body_test() -> Nil {
   let #(received, client) =
     connect_test_client()
@@ -2238,12 +2206,8 @@ pub fn head_response_has_length_but_no_body_test() -> Nil {
 }
 
 pub fn no_content_response_drops_body_and_length_test() -> Nil {
-  let handler = fn(_request) { text(204, "never sent") }
-
   let #(received, _client) =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.get(1, "/")
+    get_root(fn(_request) { text(204, "never sent") })
     |> client.response(1)
 
   let assert client.Response(status: 204, headers:, body: <<>>) = received
@@ -2252,15 +2216,11 @@ pub fn no_content_response_drops_body_and_length_test() -> Nil {
 }
 
 pub fn streamed_no_content_response_sends_no_body_test() -> Nil {
-  let handler = fn(_request) {
-    use writer <- ewe.stream_response(response.new(204))
-    ewe.finish_chunk(writer, <<"never sent">>)
-  }
-
   let #(received, _client) =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.get(1, "/")
+    get_root(fn(_request) {
+      use writer <- ewe.stream_response(response.new(204))
+      ewe.finish_chunk(writer, <<"never sent">>)
+    })
     |> client.response(1)
 
   let assert client.Response(status: 204, body: <<>>, ..) = received
@@ -2268,28 +2228,20 @@ pub fn streamed_no_content_response_sends_no_body_test() -> Nil {
 }
 
 pub fn reset_content_response_ends_on_headers_test() -> Nil {
-  let handler = fn(_request) {
+  get_root(fn(_request) {
     text(205, "never sent")
     |> response.set_header("content-length", "99")
-  }
-
-  client.serve(handler)
-  |> client.handshake([])
-  |> client.get(1, "/")
+  })
   |> expect_reset_content
 }
 
 pub fn reset_content_response_skips_streaming_callback_test() -> Nil {
   let streamed = process.new_subject()
-  let handler = fn(_request) {
+  get_root(fn(_request) {
     use writer <- ewe.stream_response(response.new(205))
     process.send(streamed, Nil)
     ewe.finish_chunk(writer, <<"never sent">>)
-  }
-
-  client.serve(handler)
-  |> client.handshake([])
-  |> client.get(1, "/")
+  })
   |> expect_reset_content
 
   assert process.receive(streamed, 0) == Error(Nil)
@@ -2312,14 +2264,22 @@ fn expect_reset_content(client: client.Client) -> Nil {
   assert client.is_quiet(client)
 }
 
-pub fn connect_reaches_the_handler_test() -> Nil {
-  let handler = fn(request: request.Request(ewe.Connection)) {
-    assert request.method == http.Connect
-    text(200, "tunnel to " <> request.host)
-  }
+fn get_root(
+  handler: fn(request.Request(ewe.Connection)) -> response.Response(ewe.Body),
+) -> client.Client {
+  client.serve(handler)
+  |> client.handshake([])
+  |> client.get(1, "/")
+}
 
+// CONNECT and WebSocket sessions ----------------------------------------------
+
+pub fn connect_reaches_the_handler_test() -> Nil {
   let #(received, _client) =
-    client.serve(handler)
+    client.serve(fn(request: request.Request(ewe.Connection)) {
+      assert request.method == http.Connect
+      text(200, "tunnel to " <> request.host)
+    })
     |> client.handshake([])
     |> client.headers(
       1,
@@ -2336,44 +2296,23 @@ pub fn connect_reaches_the_handler_test() -> Nil {
   assert list.key_find(headers, "content-length") == Error(Nil)
 }
 
-pub fn handler_reads_the_request_after_responding_test() -> Nil {
-  let parent = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    use writer <- ewe.stream_response(response.new(200))
-    let assert Ok(Nil) = ewe.finish_response(writer)
-    process.send(
-      parent,
-      ewe.read_body(req, 100) |> result.map(fn(req) { req.body }),
+pub fn protocol_is_refused_when_not_advertised_test() -> Nil {
+  let _client =
+    connect_test_client_with_options(
+      ewe.Http2Options(..ewe.default_http2_options(), websocket: False),
     )
-    Ok(Nil)
-  }
-
-  let client =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, expect_fields("100-continue"), False)
-  let #(received, client) = client.response(client, 1)
-  let assert client.Response(status: 200, ..) = received
-
-  assert client.is_quiet(client)
-  let _client = client.data(client, 1, <<"late body">>, True)
-
-  assert process.receive(parent, 1000) == Ok(Ok(<<"late body">>))
-}
-
-fn websocket_request() -> List(#(String, String)) {
-  [
-    #(":method", "CONNECT"),
-    #(":protocol", "websocket"),
-    #(":scheme", "http"),
-    #(":authority", "localhost"),
-    #(":path", "/"),
-    #("sec-websocket-version", "13"),
-  ]
+    |> client.headers(
+      1,
+      [#(":protocol", "websocket"), ..client.request_fields("CONNECT", "/")],
+      True,
+    )
+    |> expect_reset(1, frame.ProtocolError)
+  Nil
 }
 
 pub fn failed_websocket_init_resets_only_its_stream_test() -> Nil {
   let closed = process.new_subject()
+
   let handler = fn(req: request.Request(ewe.Connection)) {
     case req.method {
       http.Connect ->
@@ -2386,6 +2325,7 @@ pub fn failed_websocket_init_resets_only_its_stream_test() -> Nil {
       _method -> app(req)
     }
   }
+
   let fields =
     list.append(websocket_request(), [
       #("sec-websocket-extensions", "permessage-deflate"),
@@ -2394,32 +2334,12 @@ pub fn failed_websocket_init_resets_only_its_stream_test() -> Nil {
     client.serve(handler)
     |> client.handshake([])
     |> client.headers(1, fields, False)
+
   let #(response, client) = client.response(client, 1)
   let assert client.Reset(_reason) = response
   let #(next, _client) = client.get(client, 3, "/hello") |> client.response(3)
   let assert client.Response(status: 200, body: <<"hello">>, ..) = next
   assert process.receive(closed, 0) == Error(Nil)
-}
-
-fn websocket_echo(
-  req: request.Request(ewe.Connection),
-) -> response.Response(ewe.Body) {
-  ewe.websocket(
-    request: req,
-    on_init: fn(_conn, selector) { #(Nil, selector) },
-    handler: fn(conn, state, message) {
-      case message {
-        ewe.TextFrame(text) -> {
-          let assert Ok(Nil) = ewe.send_text_frame(conn, text)
-          ewe.continue(state)
-        }
-
-        ewe.BinaryFrame(_data) | ewe.UserMessage(_message) ->
-          ewe.continue(state)
-      }
-    },
-    on_close: fn(_state) { Nil },
-  )
 }
 
 pub fn websocket_limits_apply_to_extended_connect_test() -> Nil {
@@ -2462,6 +2382,7 @@ pub fn websocket_over_extended_connect_test() -> Nil {
     client.serve(websocket_echo)
     |> client.handshake([])
     |> client.headers(1, websocket_request(), False)
+
   let #(headers, client) = client.receive(client)
   let assert frame.Headers(stream_id: 1, end_stream: False, ..) = headers
 
@@ -2482,65 +2403,25 @@ pub fn websocket_over_extended_connect_test() -> Nil {
   Nil
 }
 
-pub fn write_after_the_response_ended_fails_at_once_test() -> Nil {
-  let parent = process.new_subject()
-  let handler = fn(_req: request.Request(ewe.Connection)) {
-    use writer <- ewe.stream_response(response.new(200))
-    let assert Ok(Nil) = ewe.finish_response(writer)
-    process.send(parent, ewe.send_chunk(writer, <<"late">>))
-    Ok(Nil)
-  }
-
-  let #(received, _client) =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.get(1, "/")
-    |> client.response(1)
-  let assert client.Response(status: 200, body: <<>>, ..) = received
-
-  assert process.receive(parent, 1000) == Ok(Error(ewe.ConnectionClosed))
-}
-
-pub fn reading_the_body_again_after_the_stream_ended_returns_at_once_test() -> Nil {
-  let parent = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    let assert Ok(_read) = ewe.read_body(req, 100)
-    use writer <- ewe.stream_response(response.new(200))
-    let assert Ok(Nil) = ewe.finish_response(writer)
-    process.send(
-      parent,
-      ewe.read_body(req, 100) |> result.map(fn(req) { req.body }),
-    )
-    Ok(Nil)
-  }
-
-  let _client =
-    client.serve(handler)
-    |> client.handshake([])
-    |> client.headers(1, client.request_fields("POST", "/"), False)
-    |> client.data(1, <<"body">>, True)
-  assert process.receive(parent, 1000) == Ok(Ok(<<>>))
-}
-
 pub fn websocket_on_close_runs_after_stream_ends_test() -> Nil {
   let closing = process.new_subject()
-  let handler = fn(req: request.Request(ewe.Connection)) {
-    ewe.websocket(
-      request: req,
-      on_init: fn(_conn, selector) { #(Nil, selector) },
-      handler: fn(_conn, _state, _message) { ewe.stop() },
-      on_close: fn(_state) {
-        let release = process.new_subject()
-        process.send(closing, release)
-        process.receive_forever(release)
-      },
-    )
-  }
 
   let client =
-    client.serve(handler)
+    client.serve(fn(req: request.Request(ewe.Connection)) {
+      ewe.websocket(
+        request: req,
+        on_init: fn(_conn, selector) { #(Nil, selector) },
+        handler: fn(_conn, _state, _message) { ewe.stop() },
+        on_close: fn(_state) {
+          let release = process.new_subject()
+          process.send(closing, release)
+          process.receive_forever(release)
+        },
+      )
+    })
     |> client.handshake([])
     |> client.headers(1, websocket_request(), False)
+
   let #(_headers, client) = client.receive(client)
 
   let #(ended, _client) =
@@ -2550,4 +2431,166 @@ pub fn websocket_on_close_runs_after_stream_ends_test() -> Nil {
 
   let assert Ok(release) = process.receive(closing, 1000)
   process.send(release, Nil)
+}
+
+fn websocket_request() -> List(#(String, String)) {
+  [
+    #(":method", "CONNECT"),
+    #(":protocol", "websocket"),
+    #(":scheme", "http"),
+    #(":authority", "localhost"),
+    #(":path", "/"),
+    #("sec-websocket-version", "13"),
+  ]
+}
+
+fn websocket_echo(
+  req: request.Request(ewe.Connection),
+) -> response.Response(ewe.Body) {
+  ewe.websocket(
+    request: req,
+    on_init: fn(_conn, selector) { #(Nil, selector) },
+    handler: fn(conn, state, message) {
+      case message {
+        ewe.TextFrame(text) -> {
+          let assert Ok(Nil) = ewe.send_text_frame(conn, text)
+          ewe.continue(state)
+        }
+
+        ewe.BinaryFrame(_data) | ewe.UserMessage(_message) ->
+          ewe.continue(state)
+      }
+    },
+    on_close: fn(_state) { Nil },
+  )
+}
+
+// Test server and client setup ------------------------------------------------
+
+fn connect_test_client() -> client.Client {
+  client.serve(app) |> client.handshake([])
+}
+
+fn connect_test_client_with_options(
+  options: ewe.Http2Options,
+) -> client.Client {
+  client.serve_with(app, options) |> client.handshake([])
+}
+
+fn app(req: request.Request(ewe.Connection)) -> response.Response(ewe.Body) {
+  case request.path_segments(req) {
+    ["hello"] -> text(200, "hello")
+
+    ["big", size] -> {
+      let assert Ok(size) = int.parse(size)
+      response.new(200)
+      |> response.set_body(ewe.Bytes(bytes_tree.from_bit_array(filler(size))))
+    }
+
+    ["hang"] -> {
+      process.sleep_forever()
+      text(200, "")
+    }
+
+    _path -> text(404, "")
+  }
+}
+
+fn text(status: Int, body: String) -> response.Response(ewe.Body) {
+  response.new(status) |> response.set_body(ewe.Text(body))
+}
+
+fn filler(size: Int) -> BitArray {
+  string.repeat("x", size) |> bit_array.from_string
+}
+
+// Frame helpers ---------------------------------------------------------------
+
+fn await_processed_frames(client: client.Client) -> client.Client {
+  let data = <<"body-ack">>
+  let #(reply, client) =
+    client.send(client, frame.Ping(ack: False, data:))
+    |> client.receive_any
+
+  assert reply == frame.Ping(ack: True, data:)
+  client
+}
+
+fn expect_goaway(client: client.Client, error: frame.ErrorCode) -> Nil {
+  let #(received, client) =
+    client.skip_until(client, fn(received) {
+      case received {
+        frame.Goaway(..) -> True
+        _frame -> False
+      }
+    })
+  let assert frame.Goaway(error: sent, ..) = received
+
+  assert sent == error
+  assert client.is_closed(client)
+}
+
+fn expect_reset(
+  client: client.Client,
+  stream_id: Int,
+  error: frame.ErrorCode,
+) -> client.Client {
+  let #(received, client) = client.receive(client)
+
+  assert received == frame.RstStream(stream_id:, error:)
+  client
+}
+
+fn expect_data(
+  client: client.Client,
+  stream_id: Int,
+  size: Int,
+  end_stream: Bool,
+) -> client.Client {
+  let #(received, client) = client.receive(client)
+  let assert frame.Data(stream_id: id, data:, end_stream: last, ..) = received
+  assert id == stream_id
+  assert last == end_stream
+  assert data == filler(size)
+  client
+}
+
+fn request_response_headers(
+  client: client.Client,
+  stream_id: Int,
+  path: String,
+) -> client.Client {
+  let #(received, client) =
+    client.get(client, stream_id, path) |> client.receive
+  let assert frame.Headers(stream_id: id, end_stream: False, ..) = received
+  assert id == stream_id
+  client
+}
+
+fn receive_response_fields(
+  client: client.Client,
+  end_stream: Bool,
+) -> #(List(#(String, String)), client.Client) {
+  let #(received, client) = client.receive(client)
+  let assert frame.Headers(
+    stream_id: 1,
+    end_stream: ended,
+    end_headers:,
+    fragment:,
+    ..,
+  ) = received
+  assert ended == end_stream
+  client.decode_block(client, [fragment], end_headers)
+}
+
+fn receive_data_bytes(client: client.Client, remaining: Int) -> client.Client {
+  case remaining {
+    0 -> client
+
+    _remaining -> {
+      let #(received, client) = client.receive(client)
+      let assert frame.Data(payload_length:, ..) = received
+      receive_data_bytes(client, remaining - payload_length)
+    }
+  }
 }

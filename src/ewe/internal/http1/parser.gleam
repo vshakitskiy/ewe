@@ -9,46 +9,7 @@ import gleam/result
 import gleam/string
 import gleam/uri
 
-const ascii_zero = 48
-
-const ascii_nine = 57
-
-const ascii_upper_a = 65
-
-const ascii_upper_z = 90
-
-const ascii_lower_a = 97
-
-const ascii_lower_z = 122
-
-// Space plus the fixed-width HTTP-version.
-const version_suffix_size = 9
-
-pub type Version {
-  Http10
-  Http11
-}
-
-pub type RequestHead {
-  RequestHead(
-    method: http.Method,
-    host: String,
-    port: option.Option(Int),
-    path: String,
-    query: option.Option(String),
-    version: Version,
-    headers: List(#(String, String)),
-  )
-}
-
-pub type RequestMetadata {
-  RequestMetadata(
-    framing: http1.RequestBodyFraming,
-    keep_alive: http1.KeepAlive,
-    upgrade: option.Option(http1.Upgrade),
-    expect_continue: Bool,
-  )
-}
+// Parse errors ----------------------------------------------------------------
 
 pub type ParseError {
   RequestLineTooLong
@@ -126,6 +87,34 @@ pub fn error_to_status(error: ParseError) -> Int {
   }
 }
 
+// Request head ----------------------------------------------------------------
+
+pub type Version {
+  Http10
+  Http11
+}
+
+pub type RequestHead {
+  RequestHead(
+    method: http.Method,
+    host: String,
+    port: option.Option(Int),
+    path: String,
+    query: option.Option(String),
+    version: Version,
+    headers: List(#(String, String)),
+  )
+}
+
+pub type RequestMetadata {
+  RequestMetadata(
+    framing: http1.RequestBodyFraming,
+    keep_alive: http1.KeepAlive,
+    upgrade: option.Option(http1.Upgrade),
+    expect_continue: Bool,
+  )
+}
+
 pub type HeadParse {
   Complete(head: RequestHead, metadata: RequestMetadata, remaining: BitArray)
   Incomplete
@@ -188,6 +177,8 @@ pub fn try_step(
     ParseError(error) -> ParseError(error)
   }
 }
+
+// Request line ----------------------------------------------------------------
 
 fn parse_request_line(
   buffer: BitArray,
@@ -254,6 +245,16 @@ fn parse_other_method(line: BitArray) -> ParseStep(#(http.Method, BitArray)) {
   }
 }
 
+@external(erlang, "ewe_ffi", "find_space")
+fn find_space(bits: BitArray) -> Result(Int, Nil)
+
+const ascii_zero = 48
+
+const ascii_nine = 57
+
+// Space plus the fixed-width HTTP-version.
+const version_suffix_size = 9
+
 fn parse_target_version(bits: BitArray) -> ParseStep(#(BitArray, Version)) {
   let size = bit_array.byte_size(bits)
 
@@ -262,6 +263,7 @@ fn parse_target_version(bits: BitArray) -> ParseStep(#(BitArray, Version)) {
 
     False -> {
       let target_size = size - version_suffix_size
+
       case bits {
         <<target:bytes-size(target_size), " HTTP/1.1">> ->
           StepDone(#(target, Http11))
@@ -279,44 +281,7 @@ fn parse_target_version(bits: BitArray) -> ParseStep(#(BitArray, Version)) {
   }
 }
 
-fn split_target(
-  target: BitArray,
-) -> ParseStep(#(String, option.Option(String))) {
-  case find_question(target) {
-    Error(Nil) -> {
-      use path <- try_step(decode_utf8_component(target, BadTarget))
-      StepDone(#(path, option.None))
-    }
-
-    Ok(position) -> {
-      let size = bit_array.byte_size(target)
-
-      case target {
-        <<
-          path:bytes-size(position),
-          "?",
-          query:bytes-size(size - position - 1),
-        >> -> {
-          use path <- try_step(decode_utf8_component(path, BadTarget))
-          use query <- try_step(decode_utf8_component(query, BadTarget))
-          StepDone(#(path, option.Some(query)))
-        }
-
-        _target -> ParseError(BadTarget)
-      }
-    }
-  }
-}
-
-fn decode_utf8_component(
-  bits: BitArray,
-  on_error: ParseError,
-) -> ParseStep(String) {
-  case bit_array.to_string(bits) {
-    Ok(value) -> StepDone(value)
-    Error(Nil) -> ParseError(on_error)
-  }
-}
+// Request target --------------------------------------------------------------
 
 fn resolve_target(
   method: http.Method,
@@ -329,10 +294,9 @@ fn resolve_target(
       case target.parse_authority(target) {
         Ok(#(host, option.Some(_port) as port)) if host != <<>> -> {
           use _header_host <- try_step(resolve_host(version, header_host))
-          case bit_array.to_string(host) {
-            Ok(host) -> StepDone(#(host, port, "", option.None))
-            Error(Nil) -> ParseError(BadTarget)
-          }
+          use host <- try_step(decode_utf8_component(host))
+
+          StepDone(#(host, port, "", option.None))
         }
 
         Ok(_invalid_authority) -> ParseError(BadTarget)
@@ -343,6 +307,7 @@ fn resolve_target(
       use #(authority, path, query) <- try_step(resolve_path(target, method))
       use header_host <- try_step(resolve_host(version, header_host))
       let #(host, port) = option.unwrap(authority, header_host)
+
       StepDone(#(host, port, path, query))
     }
   }
@@ -391,12 +356,45 @@ fn resolve_origin_path(
   }
 }
 
+fn split_target(
+  target: BitArray,
+) -> ParseStep(#(String, option.Option(String))) {
+  case find_question(target) {
+    Error(Nil) -> {
+      use path <- try_step(decode_utf8_component(target))
+      StepDone(#(path, option.None))
+    }
+
+    Ok(position) -> {
+      let size = bit_array.byte_size(target)
+
+      case target {
+        <<
+          path:bytes-size(position),
+          "?",
+          query:bytes-size(size - position - 1),
+        >> -> {
+          use path <- try_step(decode_utf8_component(path))
+          use query <- try_step(decode_utf8_component(query))
+          StepDone(#(path, option.Some(query)))
+        }
+
+        _target -> ParseError(BadTarget)
+      }
+    }
+  }
+}
+
+@external(erlang, "ewe_ffi", "find_question")
+fn find_question(bits: BitArray) -> Result(Int, Nil)
+
 fn resolve_other_absolute_uri(
   target: BitArray,
 ) -> ParseStep(
   #(option.Option(#(String, option.Option(Int))), String, option.Option(String)),
 ) {
-  use text <- try_step(decode_utf8_component(target, BadTarget))
+  use text <- try_step(decode_utf8_component(target))
+
   case uri.parse(text) {
     Ok(uri.Uri(
       scheme: option.Some(scheme),
@@ -414,6 +412,7 @@ fn resolve_other_absolute_uri(
         True -> "[" <> host <> "]"
         False -> host
       }
+
       StepDone(#(option.Some(#(host, port)), path, query))
     }
 
@@ -431,7 +430,7 @@ fn split_authority(
     <<authority:bytes-size(position), origin:bits>> ->
       case target.parse_authority(authority) {
         Ok(#(host, port)) if host != <<>> -> {
-          use host <- try_step(decode_utf8_component(host, BadTarget))
+          use host <- try_step(decode_utf8_component(host))
 
           let origin = case origin {
             <<"/", _path:bits>> -> origin
@@ -448,6 +447,9 @@ fn split_authority(
   }
 }
 
+@external(erlang, "ewe_ffi", "find_authority_end")
+fn find_authority_end(bits: BitArray) -> Result(Int, Nil)
+
 fn resolve_host(
   version: Version,
   header_host: option.Option(#(String, option.Option(Int))),
@@ -458,6 +460,15 @@ fn resolve_host(
     option.None, Http11 -> ParseError(MissingHost)
   }
 }
+
+fn decode_utf8_component(bits: BitArray) -> ParseStep(String) {
+  case bit_array.to_string(bits) {
+    Ok(value) -> StepDone(value)
+    Error(Nil) -> ParseError(BadTarget)
+  }
+}
+
+// Header fields ---------------------------------------------------------------
 
 pub type ConnectionIntent {
   RequestedKeepAlive
@@ -502,76 +513,6 @@ pub fn initial_header_state() -> HeaderState {
   )
 }
 
-fn resolve_metadata(
-  state: HeaderState,
-  version: Version,
-) -> ParseStep(RequestMetadata) {
-  case state.content_length, state.transfer_encoding {
-    _length, UnsupportedFinal -> ParseError(AmbiguousFraming)
-    option.Some(_length), AdditionalCodingBeforeFinalChunked ->
-      ParseError(AmbiguousFraming)
-    option.None, AdditionalCodingBeforeFinalChunked ->
-      ParseError(UnsupportedTransferEncoding)
-    option.Some(_length), ChunkedFinal -> ParseError(AmbiguousFraming)
-    option.Some(length), NoTransferEncoding ->
-      StepDone(complete_metadata(state, version, http1.Fixed(length)))
-
-    option.None, ChunkedFinal ->
-      case version {
-        Http11 -> StepDone(complete_metadata(state, version, http1.Chunked))
-        Http10 -> ParseError(AmbiguousFraming)
-      }
-
-    option.None, NoTransferEncoding ->
-      StepDone(complete_metadata(state, version, http1.NoBody))
-  }
-}
-
-fn complete_metadata(
-  state: HeaderState,
-  version: Version,
-  framing: http1.RequestBodyFraming,
-) -> RequestMetadata {
-  let keep_alive = case state.connection, version {
-    RequestedKeepAlive, _version -> http1.KeepAlive
-    RequestedClose, _version -> http1.CloseAfterResponse
-    NothingRequested, Http11 -> http1.KeepAlive
-    NothingRequested, Http10 -> http1.CloseAfterResponse
-  }
-  let expect_continue = case framing, version {
-    http1.NoBody, _version | http1.Fixed(0), _version | _framing, Http10 ->
-      False
-    http1.Fixed(_length), Http11 | http1.Chunked, Http11 ->
-      state.expect_continue
-  }
-  RequestMetadata(
-    framing:,
-    keep_alive:,
-    upgrade: case version {
-      Http11 -> resolve_upgrade(state)
-      Http10 -> option.None
-    },
-    expect_continue:,
-  )
-}
-
-fn resolve_upgrade(state: HeaderState) -> option.Option(http1.Upgrade) {
-  case state.connection_upgrade, state.upgrade {
-    True, option.Some("websocket") ->
-      option.Some(http1.WebsocketUpgrade(
-        key: case state.websocket_keys {
-          [key] -> option.Some(key)
-          _missing_or_duplicate -> option.None
-        },
-        version: state.websocket_version,
-        extensions: state.websocket_extensions,
-      ))
-
-    True, option.Some(name) -> option.Some(http1.OtherUpgrade(name))
-    True, option.None | False, _upgrade -> option.None
-  }
-}
-
 pub fn parse_headers(
   buffer: BitArray,
   acc: List(#(String, String)),
@@ -597,9 +538,11 @@ pub fn parse_headers(
           case is_request_field_value(value) {
             True -> {
               let name = unsafe_to_string(name)
+
               case record_header_metadata(name, value, state) {
                 StepDone(state) -> {
                   let header = #(name, unsafe_to_string(value))
+
                   parse_headers(
                     rest,
                     [header, ..acc],
@@ -647,34 +590,37 @@ fn record_header_metadata(
       }
 
     "transfer-encoding" -> {
-      let transfer_encoding = case
-        state.transfer_encoding,
+      let codings =
         value
         |> field.lowercase_ascii
         |> split_comma_list
         |> list.filter(fn(token) { token != <<>> })
         |> list.reverse
-      {
+
+      let transfer_encoding = case state.transfer_encoding, codings {
         NoTransferEncoding, [<<"chunked">>] -> ChunkedFinal
         _previous, [<<"chunked">>, ..] -> AdditionalCodingBeforeFinalChunked
         _transfer_encoding, _codings -> UnsupportedFinal
       }
+
       StepDone(HeaderState(..state, transfer_encoding:))
     }
 
     "connection" -> {
       let requested = value |> field.lowercase_ascii |> split_comma_list
-      let connection = case
-        list.contains(requested, <<"close">>),
-        list.contains(requested, <<"keep-alive">>)
-      {
+      let close = list.contains(requested, <<"close">>)
+      let keep_alive = list.contains(requested, <<"keep-alive">>)
+
+      let connection = case close, keep_alive {
         True, _keep_alive -> RequestedClose
         False, True if state.connection != RequestedClose -> RequestedKeepAlive
         False, True -> RequestedClose
         False, False -> state.connection
       }
+
       let connection_upgrade =
         state.connection_upgrade || list.contains(requested, <<"upgrade">>)
+
       StepDone(HeaderState(..state, connection:, connection_upgrade:))
     }
 
@@ -729,42 +675,15 @@ fn record_header_metadata(
   }
 }
 
-type Line {
-  Line(content: BitArray, rest: BitArray)
-  NeedMore
-  LineTooLong
-  BadFraming
-}
-
-pub fn extract_line(
-  buffer: BitArray,
-  max_len: Int,
-  too_long: ParseError,
-  malformed: ParseError,
-) -> ParseStep(#(BitArray, BitArray)) {
-  case split_line(buffer, max_len) {
-    Line(content:, rest:) -> StepDone(#(content, rest))
-    NeedMore -> NeedMoreData
-    LineTooLong -> ParseError(too_long)
-    BadFraming -> ParseError(malformed)
-  }
-}
-
 fn split_comma_list(value: BitArray) -> List(BitArray) {
   field.split_comma(value) |> list.map(field.trim_ows)
 }
 
-@external(erlang, "ewe_ffi", "find_space")
-fn find_space(bits: BitArray) -> Result(Int, Nil)
+@external(erlang, "ewe_ffi", "is_request_field_value")
+fn is_request_field_value(value: BitArray) -> Bool
 
-@external(erlang, "ewe_ffi", "find_question")
-fn find_question(bits: BitArray) -> Result(Int, Nil)
-
-@external(erlang, "ewe_ffi", "find_authority_end")
-fn find_authority_end(bits: BitArray) -> Result(Int, Nil)
-
-@external(erlang, "ewe_ffi", "split_line")
-fn split_line(buffer: BitArray, max_len: Int) -> Line
+@external(erlang, "ewe_ffi", "identity")
+fn unsafe_to_string(bits: BitArray) -> String
 
 fn split_field(line: BitArray) -> Result(#(BitArray, BitArray), Nil) {
   case line {
@@ -794,6 +713,14 @@ fn split_field(line: BitArray) -> Result(#(BitArray, BitArray), Nil) {
     _other -> scan_field_name(line, line, 0)
   }
 }
+
+const ascii_upper_a = 65
+
+const ascii_upper_z = 90
+
+const ascii_lower_a = 97
+
+const ascii_lower_z = 122
 
 fn scan_field_name(
   tail: BitArray,
@@ -833,8 +760,102 @@ fn scan_field_name(
   }
 }
 
-@external(erlang, "ewe_ffi", "is_request_field_value")
-fn is_request_field_value(value: BitArray) -> Bool
+// Request metadata ------------------------------------------------------------
 
-@external(erlang, "ewe_ffi", "identity")
-fn unsafe_to_string(bits: BitArray) -> String
+fn resolve_metadata(
+  state: HeaderState,
+  version: Version,
+) -> ParseStep(RequestMetadata) {
+  case state.content_length, state.transfer_encoding {
+    _length, UnsupportedFinal -> ParseError(AmbiguousFraming)
+    option.Some(_length), AdditionalCodingBeforeFinalChunked ->
+      ParseError(AmbiguousFraming)
+    option.None, AdditionalCodingBeforeFinalChunked ->
+      ParseError(UnsupportedTransferEncoding)
+    option.Some(_length), ChunkedFinal -> ParseError(AmbiguousFraming)
+    option.Some(length), NoTransferEncoding ->
+      StepDone(complete_metadata(state, version, http1.Fixed(length)))
+
+    option.None, ChunkedFinal ->
+      case version {
+        Http11 -> StepDone(complete_metadata(state, version, http1.Chunked))
+        Http10 -> ParseError(AmbiguousFraming)
+      }
+
+    option.None, NoTransferEncoding ->
+      StepDone(complete_metadata(state, version, http1.NoBody))
+  }
+}
+
+fn complete_metadata(
+  state: HeaderState,
+  version: Version,
+  framing: http1.RequestBodyFraming,
+) -> RequestMetadata {
+  let keep_alive = case state.connection, version {
+    RequestedKeepAlive, _version -> http1.KeepAlive
+    RequestedClose, _version -> http1.CloseAfterResponse
+    NothingRequested, Http11 -> http1.KeepAlive
+    NothingRequested, Http10 -> http1.CloseAfterResponse
+  }
+
+  let expect_continue = case framing, version {
+    http1.NoBody, _version | http1.Fixed(0), _version | _framing, Http10 ->
+      False
+    http1.Fixed(_length), Http11 | http1.Chunked, Http11 ->
+      state.expect_continue
+  }
+
+  RequestMetadata(
+    framing:,
+    keep_alive:,
+    upgrade: case version {
+      Http11 -> resolve_upgrade(state)
+      Http10 -> option.None
+    },
+    expect_continue:,
+  )
+}
+
+fn resolve_upgrade(state: HeaderState) -> option.Option(http1.Upgrade) {
+  case state.connection_upgrade, state.upgrade {
+    True, option.Some("websocket") ->
+      option.Some(http1.WebsocketUpgrade(
+        key: case state.websocket_keys {
+          [key] -> option.Some(key)
+          _missing_or_duplicate -> option.None
+        },
+        version: state.websocket_version,
+        extensions: state.websocket_extensions,
+      ))
+
+    True, option.Some(name) -> option.Some(http1.OtherUpgrade(name))
+    True, option.None | False, _upgrade -> option.None
+  }
+}
+
+// Line framing ----------------------------------------------------------------
+
+type Line {
+  Line(content: BitArray, rest: BitArray)
+  NeedMore
+  LineTooLong
+  BadFraming
+}
+
+pub fn extract_line(
+  buffer: BitArray,
+  max_len: Int,
+  too_long: ParseError,
+  malformed: ParseError,
+) -> ParseStep(#(BitArray, BitArray)) {
+  case split_line(buffer, max_len) {
+    Line(content:, rest:) -> StepDone(#(content, rest))
+    NeedMore -> NeedMoreData
+    LineTooLong -> ParseError(too_long)
+    BadFraming -> ParseError(malformed)
+  }
+}
+
+@external(erlang, "ewe_ffi", "split_line")
+fn split_line(buffer: BitArray, max_len: Int) -> Line

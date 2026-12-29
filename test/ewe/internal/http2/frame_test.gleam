@@ -3,27 +3,7 @@ import gleam/bit_array
 import gleam/list
 import gleam/option.{None, Some}
 
-fn raw(
-  frame_type: Int,
-  flags: Int,
-  stream_id: Int,
-  payload: BitArray,
-) -> BitArray {
-  <<
-    { bit_array.byte_size(payload) }:24,
-    frame_type:8,
-    flags:8,
-    0:1,
-    stream_id:31,
-    payload:bits,
-  >>
-}
-
-fn decode(bits: BitArray) -> frame.Decoded {
-  frame.decode(bits, 16_384)
-}
-
-// Decoding and validation
+// Frame boundaries and flags --------------------------------------------------
 
 pub fn partial_header_is_incomplete_test() -> Nil {
   assert decode(<<0:24, 0x0:8>>) == frame.NeedMoreData
@@ -53,53 +33,18 @@ pub fn frame_over_max_frame_size_is_frame_size_error_test() -> Nil {
     == frame.ConnectionError(frame.FrameSizeError)
 }
 
-pub fn padded_data_counts_padding_in_size_test() -> Nil {
-  assert decode(raw(0x0, 0x8, 1, <<2, "hi", 0, 0>>))
-    == frame.Decoded(frame.Data(1, False, <<"hi">>, 5), <<>>)
-}
+pub fn fixed_size_frames_of_wrong_length_are_frame_size_errors_test() -> Nil {
+  use #(frame_type, stream_id, payload) <- list.each([
+    #(0x3, 1, <<0:24>>),
+    #(0x6, 0, <<0:32>>),
+    #(0x8, 1, <<100:40>>),
+  ])
 
-pub fn padding_as_long_as_the_payload_is_protocol_error_test() -> Nil {
-  assert decode(raw(0x0, 0x8, 1, <<5, "hi", 0, 0>>))
-    == frame.ConnectionError(frame.ProtocolError)
-}
-
-pub fn padded_frame_without_pad_length_is_frame_size_error_test() -> Nil {
-  assert decode(raw(0x0, 0x8, 1, <<>>))
+  assert decode(raw(frame_type, 0x0, stream_id, payload))
     == frame.ConnectionError(frame.FrameSizeError)
 }
 
-pub fn headers_priority_fields_are_stripped_test() -> Nil {
-  assert decode(raw(0x1, 0x24, 3, <<1:1, 1:31, 16:8, 0x82>>))
-    == frame.Decoded(frame.Headers(3, False, True, Some(1), <<0x82>>), <<>>)
-}
-
-pub fn headers_too_short_for_priority_is_frame_size_error_test() -> Nil {
-  assert decode(raw(0x1, 0x24, 3, <<0, 0>>))
-    == frame.ConnectionError(frame.FrameSizeError)
-}
-
-pub fn priority_of_wrong_length_is_a_stream_error_test() -> Nil {
-  assert decode(<<raw(0x2, 0x0, 3, <<0:32>>):bits, "rest">>)
-    == frame.StreamError(3, frame.FrameSizeError, <<"rest">>)
-}
-
-pub fn settings_ack_with_payload_is_frame_size_error_test() -> Nil {
-  assert decode(raw(0x4, 0x1, 0, <<0x1:16, 4096:32>>))
-    == frame.ConnectionError(frame.FrameSizeError)
-}
-
-pub fn settings_not_a_multiple_of_six_is_frame_size_error_test() -> Nil {
-  assert decode(raw(0x4, 0x0, 0, <<0x1:16, 4096:24>>))
-    == frame.ConnectionError(frame.FrameSizeError)
-}
-
-pub fn unknown_setting_is_dropped_test() -> Nil {
-  assert decode(raw(0x4, 0x0, 0, <<0xff:16, 1:32, 0x5:16, 20_000:32>>))
-    == frame.Decoded(
-      frame.Settings(ack: False, settings: [frame.MaxFrameSize(20_000)]),
-      <<>>,
-    )
-}
+// Stream identifiers ----------------------------------------------------------
 
 pub fn stream_frames_on_stream_zero_are_protocol_errors_test() -> Nil {
   use #(frame_type, payload) <- list.each([
@@ -125,15 +70,58 @@ pub fn connection_frames_on_a_stream_are_protocol_errors_test() -> Nil {
     == frame.ConnectionError(frame.ProtocolError)
 }
 
-pub fn fixed_size_frames_of_wrong_length_are_frame_size_errors_test() -> Nil {
-  use #(frame_type, stream_id, payload) <- list.each([
-    #(0x3, 1, <<0:24>>),
-    #(0x6, 0, <<0:32>>),
-    #(0x8, 1, <<100:40>>),
-  ])
+// DATA padding ----------------------------------------------------------------
 
-  assert decode(raw(frame_type, 0x0, stream_id, payload))
+pub fn padded_data_counts_padding_in_size_test() -> Nil {
+  assert decode(raw(0x0, 0x8, 1, <<2, "hi", 0, 0>>))
+    == frame.Decoded(frame.Data(1, False, <<"hi">>, 5), <<>>)
+}
+
+pub fn padding_as_long_as_the_payload_is_protocol_error_test() -> Nil {
+  assert decode(raw(0x0, 0x8, 1, <<5, "hi", 0, 0>>))
+    == frame.ConnectionError(frame.ProtocolError)
+}
+
+pub fn padded_frame_without_pad_length_is_frame_size_error_test() -> Nil {
+  assert decode(raw(0x0, 0x8, 1, <<>>))
     == frame.ConnectionError(frame.FrameSizeError)
+}
+
+// Priority fields -------------------------------------------------------------
+
+pub fn headers_priority_fields_are_stripped_test() -> Nil {
+  assert decode(raw(0x1, 0x24, 3, <<1:1, 1:31, 16:8, 0x82>>))
+    == frame.Decoded(frame.Headers(3, False, True, Some(1), <<0x82>>), <<>>)
+}
+
+pub fn headers_too_short_for_priority_is_frame_size_error_test() -> Nil {
+  assert decode(raw(0x1, 0x24, 3, <<0, 0>>))
+    == frame.ConnectionError(frame.FrameSizeError)
+}
+
+pub fn priority_of_wrong_length_is_a_stream_error_test() -> Nil {
+  assert decode(<<raw(0x2, 0x0, 3, <<0:32>>):bits, "rest">>)
+    == frame.StreamError(3, frame.FrameSizeError, <<"rest">>)
+}
+
+// SETTINGS frames -------------------------------------------------------------
+
+pub fn settings_ack_with_payload_is_frame_size_error_test() -> Nil {
+  assert decode(raw(0x4, 0x1, 0, <<0x1:16, 4096:32>>))
+    == frame.ConnectionError(frame.FrameSizeError)
+}
+
+pub fn settings_not_a_multiple_of_six_is_frame_size_error_test() -> Nil {
+  assert decode(raw(0x4, 0x0, 0, <<0x1:16, 4096:24>>))
+    == frame.ConnectionError(frame.FrameSizeError)
+}
+
+pub fn unknown_setting_is_dropped_test() -> Nil {
+  assert decode(raw(0x4, 0x0, 0, <<0xff:16, 1:32, 0x5:16, 20_000:32>>))
+    == frame.Decoded(
+      frame.Settings(ack: False, settings: [frame.MaxFrameSize(20_000)]),
+      <<>>,
+    )
 }
 
 pub fn invalid_setting_values_are_rejected_test() -> Nil {
@@ -149,7 +137,7 @@ pub fn invalid_setting_values_are_rejected_test() -> Nil {
     == frame.ConnectionError(error)
 }
 
-// Encoding and DATA headers
+// Encoding and DATA headers ---------------------------------------------------
 
 pub fn encoded_frames_decode_to_themselves_test() -> Nil {
   use sent <- list.each([
@@ -181,4 +169,26 @@ pub fn encoded_frames_decode_to_themselves_test() -> Nil {
 pub fn data_header_declares_a_payload_sent_separately_test() -> Nil {
   assert <<frame.data_header(1, True, 2):bits, "hi">>
     == frame.encode(frame.Data(1, True, <<"hi">>, 2))
+}
+
+// Frame helpers ---------------------------------------------------------------
+
+fn raw(
+  frame_type: Int,
+  flags: Int,
+  stream_id: Int,
+  payload: BitArray,
+) -> BitArray {
+  <<
+    bit_array.byte_size(payload):24,
+    frame_type:8,
+    flags:8,
+    0:1,
+    stream_id:31,
+    payload:bits,
+  >>
+}
+
+fn decode(bits: BitArray) -> frame.Decoded {
+  frame.decode(bits, 16_384)
 }

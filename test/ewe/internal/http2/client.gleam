@@ -11,20 +11,7 @@ import gleam/list
 import gleam/option.{None}
 import gleam/otp/actor
 
-pub type Client {
-  Client(
-    socket: socket.Socket,
-    buffer: BitArray,
-    decoder: alpacki.DynamicTable,
-    encoder: alpacki.DynamicTable,
-  )
-}
-
-pub type Received {
-  Response(status: Int, headers: List(#(String, String)), body: BitArray)
-  Reset(error: frame.ErrorCode)
-  GoneAway(error: frame.ErrorCode)
-}
+// Test server -----------------------------------------------------------------
 
 pub fn serve(
   handler: fn(request.Request(ewe.Connection)) -> response.Response(ewe.Body),
@@ -50,16 +37,15 @@ pub fn start_server(builder: ewe.Builder) -> Int {
   port
 }
 
-pub fn connect(port: Int) -> Client {
-  let assert Ok(socket) = socket.connect(port)
-  let client =
-    Client(
-      socket:,
-      buffer: <<>>,
-      decoder: alpacki.new_dynamic(4096),
-      encoder: alpacki.new_dynamic(4096),
-    )
-  send_bits(client, <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>)
+// Connection setup and teardown -----------------------------------------------
+
+pub type Client {
+  Client(
+    socket: socket.Socket,
+    buffer: BitArray,
+    decoder: alpacki.DynamicTable,
+    encoder: alpacki.DynamicTable,
+  )
 }
 
 pub fn handshake(port: Int, settings: List(frame.Setting)) -> Client {
@@ -71,36 +57,45 @@ pub fn handshake(port: Int, settings: List(frame.Setting)) -> Client {
   let assert frame.Settings(ack: False, ..) = server_settings
 
   let client = send(client, frame.Settings(ack: True, settings: []))
-  skip_until(client, fn(received) {
-    received == frame.Settings(ack: True, settings: [])
-  }).1
-}
 
-pub fn send(client: Client, sent: frame.Frame) -> Client {
-  send_bits(client, frame.encode(sent))
-}
+  let #(_ack, client) =
+    skip_until(client, fn(received) {
+      received == frame.Settings(ack: True, settings: [])
+    })
 
-fn send_bits(client: Client, bits: BitArray) -> Client {
-  let assert Ok(Nil) = socket.send(client.socket, bits)
   client
 }
 
-pub fn encode_fields(
-  client: Client,
-  fields: List(#(String, String)),
-) -> #(BitArray, Client) {
-  let fields =
-    list.map(fields, fn(field) {
-      let #(name, value) = field
-      alpacki.HeaderField(
-        bit_array.from_string(name),
-        bit_array.from_string(value),
-        alpacki.WithIndexing,
-      )
-    })
-  let #(block, encoder) =
-    alpacki.encode_header_block(fields, client.encoder, False)
-  #(block, Client(..client, encoder:))
+pub fn connect(port: Int) -> Client {
+  let assert Ok(socket) = socket.connect(port)
+  let client =
+    Client(
+      socket:,
+      buffer: <<>>,
+      decoder: alpacki.new_dynamic(4096),
+      encoder: alpacki.new_dynamic(4096),
+    )
+
+  send_bits(client, <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>)
+}
+
+pub fn close(client: Client) -> Nil {
+  socket.close(client.socket)
+}
+
+// Sending requests and frames -------------------------------------------------
+
+pub fn get(client: Client, stream_id: Int, path: String) -> Client {
+  headers(client, stream_id, request_fields("GET", path), True)
+}
+
+pub fn request_fields(method: String, path: String) -> List(#(String, String)) {
+  [
+    #(":method", method),
+    #(":scheme", "http"),
+    #(":authority", "localhost"),
+    #(":path", path),
+  ]
 }
 
 pub fn headers(
@@ -123,17 +118,25 @@ pub fn headers(
   )
 }
 
-pub fn get(client: Client, stream_id: Int, path: String) -> Client {
-  headers(client, stream_id, request_fields("GET", path), True)
-}
+pub fn encode_fields(
+  client: Client,
+  fields: List(#(String, String)),
+) -> #(BitArray, Client) {
+  let fields =
+    list.map(fields, fn(field) {
+      let #(name, value) = field
 
-pub fn request_fields(method: String, path: String) -> List(#(String, String)) {
-  [
-    #(":method", method),
-    #(":scheme", "http"),
-    #(":authority", "localhost"),
-    #(":path", path),
-  ]
+      alpacki.HeaderField(
+        bit_array.from_string(name),
+        bit_array.from_string(value),
+        alpacki.WithIndexing,
+      )
+    })
+
+  let #(block, encoder) =
+    alpacki.encode_header_block(fields, client.encoder, False)
+
+  #(block, Client(..client, encoder:))
 }
 
 pub fn data(
@@ -153,67 +156,21 @@ pub fn data(
   )
 }
 
-pub fn receive_any(client: Client) -> #(frame.Frame, Client) {
-  let assert Ok(received) = try_receive(client, 2000)
-  received
+pub fn send(client: Client, sent: frame.Frame) -> Client {
+  send_bits(client, frame.encode(sent))
 }
 
-fn try_receive(
-  client: Client,
-  timeout: Int,
-) -> Result(#(frame.Frame, Client), socket.ReceiveError) {
-  case frame.decode(client.buffer, frame.max_frame_size) {
-    frame.Decoded(frame:, rest:) -> Ok(#(frame, Client(..client, buffer: rest)))
-
-    frame.NeedMoreData ->
-      case socket.receive_bytes(client.socket, timeout) {
-        Ok(bytes) ->
-          Client(..client, buffer: <<client.buffer:bits, bytes:bits>>)
-          |> try_receive(timeout)
-        Error(error) -> Error(error)
-      }
-
-    frame.StreamError(..) | frame.ConnectionError(..) ->
-      panic as "the server sent a malformed frame"
-  }
+fn send_bits(client: Client, bits: BitArray) -> Client {
+  let assert Ok(Nil) = socket.send(client.socket, bits)
+  client
 }
 
-pub fn receive(client: Client) -> #(frame.Frame, Client) {
-  skip_until(client, fn(received) {
-    case received {
-      frame.Settings(ack: True, ..) | frame.WindowUpdate(..) -> False
-      _frame -> True
-    }
-  })
-}
+// Reading responses -----------------------------------------------------------
 
-pub fn skip_until(
-  client: Client,
-  wanted: fn(frame.Frame) -> Bool,
-) -> #(frame.Frame, Client) {
-  let #(received, client) = receive_any(client)
-
-  case wanted(received) {
-    True -> #(received, client)
-    False -> skip_until(client, wanted)
-  }
-}
-
-pub fn is_closed(client: Client) -> Bool {
-  case try_receive(client, 2000) {
-    Error(socket.Closed) -> True
-    Error(socket.Timeout) -> False
-    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
-    Ok(#(_frame, client)) -> is_closed(client)
-  }
-}
-
-pub fn is_quiet(client: Client) -> Bool {
-  case try_receive(client, 200) {
-    Error(socket.Timeout) -> True
-    Error(socket.Closed) | Ok(_frame) -> False
-    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
-  }
+pub type Received {
+  Response(status: Int, headers: List(#(String, String)), body: BitArray)
+  Reset(error: frame.ErrorCode)
+  GoneAway(error: frame.ErrorCode)
 }
 
 pub fn response(client: Client, stream_id: Int) -> #(Received, Client) {
@@ -291,6 +248,7 @@ pub fn decode_block(
     False -> {
       let #(received, client) = receive_any(client)
       let assert frame.Continuation(end_headers:, fragment:, ..) = received
+
       decode_block(client, [fragment, ..fragments], end_headers)
     }
 
@@ -302,6 +260,7 @@ pub fn decode_block(
         remaining: <<>>,
         ..,
       )) = alpacki.decode_header_block(block, client.decoder)
+
       let fields =
         list.map(fields, fn(field) {
           let #(name, value) = field
@@ -325,14 +284,78 @@ fn send_window_updates(client: Client, stream_id: Int, size: Int) -> Client {
           frame.encode(frame.WindowUpdate(0, size)):bits,
           frame.encode(frame.WindowUpdate(stream_id, size)):bits,
         >>)
+
       client
     }
   }
 }
 
-pub fn close(client: Client) -> Nil {
-  socket.close(client.socket)
+// Receiving frames ------------------------------------------------------------
+
+pub fn receive(client: Client) -> #(frame.Frame, Client) {
+  skip_until(client, fn(received) {
+    case received {
+      frame.Settings(ack: True, ..) | frame.WindowUpdate(..) -> False
+      _frame -> True
+    }
+  })
 }
+
+pub fn skip_until(
+  client: Client,
+  wanted: fn(frame.Frame) -> Bool,
+) -> #(frame.Frame, Client) {
+  let #(received, client) = receive_any(client)
+
+  case wanted(received) {
+    True -> #(received, client)
+    False -> skip_until(client, wanted)
+  }
+}
+
+pub fn receive_any(client: Client) -> #(frame.Frame, Client) {
+  let assert Ok(received) = try_receive(client, 2000)
+  received
+}
+
+pub fn is_closed(client: Client) -> Bool {
+  case try_receive(client, 2000) {
+    Error(socket.Closed) -> True
+    Error(socket.Timeout) -> False
+    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
+    Ok(#(_frame, client)) -> is_closed(client)
+  }
+}
+
+pub fn is_quiet(client: Client) -> Bool {
+  case try_receive(client, 200) {
+    Error(socket.Timeout) -> True
+    Error(socket.Closed) | Ok(_frame) -> False
+    Error(socket.UnexpectedSocketError) -> panic as "socket receive failed"
+  }
+}
+
+fn try_receive(
+  client: Client,
+  timeout: Int,
+) -> Result(#(frame.Frame, Client), socket.ReceiveError) {
+  case frame.decode(client.buffer, frame.max_frame_size) {
+    frame.Decoded(frame:, rest:) -> Ok(#(frame, Client(..client, buffer: rest)))
+
+    frame.NeedMoreData ->
+      case socket.receive_bytes(client.socket, timeout) {
+        Ok(bytes) ->
+          Client(..client, buffer: <<client.buffer:bits, bytes:bits>>)
+          |> try_receive(timeout)
+        Error(error) -> Error(error)
+      }
+
+    frame.StreamError(..) | frame.ConnectionError(..) ->
+      panic as "the server sent a malformed frame"
+  }
+}
+
+// Polling ---------------------------------------------------------------------
 
 pub fn wait_until(condition: fn() -> Bool, tries: Int) -> Bool {
   case condition(), tries {

@@ -8,6 +8,8 @@ import gleam/option
 import tup
 import websocks
 
+// Connection options ----------------------------------------------------------
+
 pub type Options {
   Options(
     websocket_limits: websocks.Limits,
@@ -58,19 +60,7 @@ pub fn default_options() -> Options {
   )
 }
 
-pub type RequestStream {
-  RequestStream(
-    commands: process.Subject(StreamCommand),
-    stream_id: Int,
-    has_body: Bool,
-    pending_body_bytes: BitArray,
-    pending_trailers: option.Option(List(#(String, String))),
-    body_bytes_received: Int,
-    body_read_timeout_ms: Int,
-    peer: tup.Endpoint,
-    connect_protocol: option.Option(String),
-  )
-}
+// Stream commands -------------------------------------------------------------
 
 pub type ResponseEnd {
   MoreData
@@ -101,17 +91,7 @@ pub type StreamLifecycleSignal {
   Draining
 }
 
-pub type BodyReader {
-  TimedReader(reply: reference.Reference, deadline_ms: Int)
-  WebsocketReader(events: process.Subject(BodyEvent))
-}
-
-pub type BodyEvent {
-  ReadFailed
-  ChunkEvent(BitArray)
-  LastChunkEvent(BitArray, trailers: List(#(String, String)))
-  DoneEvent(trailers: List(#(String, String)))
-}
+// Response streams ------------------------------------------------------------
 
 pub type WriteAck {
   Accepted
@@ -143,40 +123,56 @@ pub type WebsocketStream {
   )
 }
 
-pub type Interrupted {
-  EweStreamReset
-  StreamEnded
-  EweConnectionClosed
-  TimedOut
+// Request body events ---------------------------------------------------------
+
+pub type BodyReader {
+  TimedReader(reply: reference.Reference, deadline_ms: Int)
+  WebsocketReader(events: process.Subject(BodyEvent))
 }
 
-pub fn interrupted_to_string(interrupted: Interrupted) -> String {
-  case interrupted {
-    EweStreamReset -> "the client reset the stream"
-    StreamEnded -> "the response had already ended"
-    EweConnectionClosed -> "the connection closed"
-    TimedOut -> "the client did not read the response in time"
+pub type BodyEvent {
+  ReadFailed
+  ChunkEvent(BitArray)
+  LastChunkEvent(BitArray, trailers: List(#(String, String)))
+  DoneEvent(trailers: List(#(String, String)))
+}
+
+pub fn send_body_event(reader: BodyReader, event: BodyEvent) -> Nil {
+  case reader {
+    TimedReader(reply, _deadline) -> {
+      let _sent = send_to_alias(reply, #(reply, event))
+      Nil
+    }
+    WebsocketReader(events) -> process.send(events, event)
   }
 }
 
-@external(erlang, "ewe_ffi", "recv_or_exit")
-pub fn receive_reply(
-  reference_to_subject_tag: reference.Reference,
-) -> Result(message, Interrupted)
+@external(erlang, "erlang", "send")
+fn send_to_alias(
+  reply: reference.Reference,
+  message: #(reference.Reference, BodyEvent),
+) -> #(reference.Reference, BodyEvent)
 
-@external(erlang, "ewe_ffi", "recv_or_exit")
-pub fn receive_reply_within(
-  reference_to_subject_tag: reference.Reference,
-  timeout_ms: Int,
-) -> Result(message, Interrupted)
+// Request body reads ----------------------------------------------------------
 
-@external(erlang, "ewe_ffi", "identity")
-pub fn reference_to_subject_tag(
-  reference: reference.Reference,
-) -> dynamic.Dynamic
+pub type RequestStream {
+  RequestStream(
+    commands: process.Subject(StreamCommand),
+    stream_id: Int,
+    has_body: Bool,
+    pending_body_bytes: BitArray,
+    pending_trailers: option.Option(List(#(String, String))),
+    body_bytes_received: Int,
+    body_read_timeout_ms: Int,
+    peer: tup.Endpoint,
+    connect_protocol: option.Option(String),
+  )
+}
 
-@external(erlang, "ewe_ffi", "is_shutdown")
-pub fn is_shutdown(reason: dynamic.Dynamic) -> Bool
+pub type BodyReadEvent {
+  Chunk(data: BitArray, stream: RequestStream)
+  Done(trailers: List(#(String, String)))
+}
 
 pub fn read_body(
   stream: RequestStream,
@@ -197,17 +193,12 @@ fn read_all(
     Error(error) -> Error(error)
     Ok(Done(trailers)) -> Ok(#(bytes_tree.to_bit_array(acc), trailers))
 
-    Ok(Chunk(data, stream)) ->
-      case stream.body_bytes_received > limit {
-        True -> Error(body.BodyTooLarge)
-        False -> read_all(stream, limit, bytes_tree.append(acc, data))
-      }
-  }
-}
+    Ok(Chunk(_data, stream)) if stream.body_bytes_received > limit ->
+      Error(body.BodyTooLarge)
 
-pub type BodyReadEvent {
-  Chunk(data: BitArray, stream: RequestStream)
-  Done(trailers: List(#(String, String)))
+    Ok(Chunk(data, stream)) ->
+      read_all(stream, limit, bytes_tree.append(acc, data))
+  }
 }
 
 pub fn read_body_chunk(
@@ -246,31 +237,6 @@ fn next_chunk(stream: RequestStream) -> Result(BodyReadEvent, body.BodyError) {
   }
 }
 
-@external(erlang, "erlang", "alias")
-fn new_reply_alias() -> reference.Reference
-
-@external(erlang, "erlang", "unalias")
-fn deactivate_reply_alias(reply: reference.Reference) -> Bool
-
-@external(erlang, "erlang", "send")
-fn send_to_alias(
-  reply: reference.Reference,
-  message: #(reference.Reference, BodyEvent),
-) -> #(reference.Reference, BodyEvent)
-
-@external(erlang, "ewe_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
-
-pub fn send_body_event(reader: BodyReader, event: BodyEvent) -> Nil {
-  case reader {
-    TimedReader(reply, _deadline) -> {
-      let _sent = send_to_alias(reply, #(reply, event))
-      Nil
-    }
-    WebsocketReader(events) -> process.send(events, event)
-  }
-}
-
 fn request_body_chunk(
   stream: RequestStream,
 ) -> Result(BodyReadEvent, body.BodyError) {
@@ -280,8 +246,10 @@ fn request_body_chunk(
 
   let result = receive_reply_within(reply, stream.body_read_timeout_ms)
   let _active = deactivate_reply_alias(reply)
+
   case result {
     Error(TimedOut) -> {
+      // A reply may have reached the mailbox before the alias was deactivated.
       let replies =
         process.unsafely_create_subject(
           process.self(),
@@ -289,6 +257,7 @@ fn request_body_chunk(
         )
       let _late_reply: Result(BodyEvent, Nil) = process.receive(replies, 0)
       process.send(stream.commands, BodyReadTimedOut(stream.stream_id))
+
       Error(body.InvalidBody)
     }
     Error(_interrupted) | Ok(ReadFailed) -> Error(body.InvalidBody)
@@ -316,3 +285,49 @@ fn count_received_body_bytes(
     body_bytes_received: stream.body_bytes_received + bit_array.byte_size(data),
   )
 }
+
+@external(erlang, "erlang", "alias")
+fn new_reply_alias() -> reference.Reference
+
+@external(erlang, "erlang", "unalias")
+fn deactivate_reply_alias(reply: reference.Reference) -> Bool
+
+@external(erlang, "ewe_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int
+
+// Worker replies and shutdown -------------------------------------------------
+
+pub type Interrupted {
+  EweStreamReset
+  StreamEnded
+  EweConnectionClosed
+  TimedOut
+}
+
+pub fn interrupted_to_string(interrupted: Interrupted) -> String {
+  case interrupted {
+    EweStreamReset -> "the client reset the stream"
+    StreamEnded -> "the response had already ended"
+    EweConnectionClosed -> "the connection closed"
+    TimedOut -> "the client did not read the response in time"
+  }
+}
+
+@external(erlang, "ewe_ffi", "recv_or_exit")
+pub fn receive_reply(
+  reference_to_subject_tag: reference.Reference,
+) -> Result(message, Interrupted)
+
+@external(erlang, "ewe_ffi", "recv_or_exit")
+pub fn receive_reply_within(
+  reference_to_subject_tag: reference.Reference,
+  timeout_ms: Int,
+) -> Result(message, Interrupted)
+
+@external(erlang, "ewe_ffi", "identity")
+pub fn reference_to_subject_tag(
+  reference: reference.Reference,
+) -> dynamic.Dynamic
+
+@external(erlang, "ewe_ffi", "is_shutdown")
+pub fn is_shutdown(reason: dynamic.Dynamic) -> Bool

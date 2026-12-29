@@ -4,6 +4,8 @@ import tup
 import tup/socket
 import websocks
 
+// Connection options ----------------------------------------------------------
+
 pub type Options {
   Options(
     websocket_limits: websocks.Limits,
@@ -31,6 +33,8 @@ pub fn default_options() -> Options {
     auto_drain_chunk_bytes: 65_536,
   )
 }
+
+// Request body and upgrades ---------------------------------------------------
 
 pub type RequestBodyReader {
   RequestBodyReader(
@@ -63,6 +67,8 @@ pub type Upgrade {
   OtherUpgrade(name: String)
 }
 
+// Request signals and connection reuse ----------------------------------------
+
 pub type RequestSignal {
   BodySignal(BodySignal)
   ResponseStreamFinished(keep_alive: KeepAlive)
@@ -78,16 +84,6 @@ pub type BodySignal {
   )
 }
 
-pub type ResponseWriter {
-  ResponseWriter(
-    transport: socket.Transport,
-    socket: socket.Socket,
-    request_signals: process.Subject(RequestSignal),
-    framing: StreamFraming,
-    keep_alive: KeepAlive,
-  )
-}
-
 pub type KeepAlive {
   KeepAlive
   CloseAfterResponse
@@ -100,9 +96,21 @@ pub fn and_keep_alive(left: KeepAlive, right: KeepAlive) -> KeepAlive {
   }
 }
 
+// Streaming responses ---------------------------------------------------------
+
 pub type StreamFraming {
   ChunkedStream
   CloseDelimitedStream
+}
+
+pub type ResponseWriter {
+  ResponseWriter(
+    transport: socket.Transport,
+    socket: socket.Socket,
+    request_signals: process.Subject(RequestSignal),
+    framing: StreamFraming,
+    keep_alive: KeepAlive,
+  )
 }
 
 pub type SseConnection {

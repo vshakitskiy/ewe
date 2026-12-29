@@ -9,7 +9,7 @@ import gleam/option
 import gleam/result
 import websocks
 
-const final_write_timeout_ms: Int = 5000
+// Opening handshake -----------------------------------------------------------
 
 pub type HandshakeError {
   MethodNotConnect
@@ -58,6 +58,8 @@ pub fn handshake(
   |> Ok
 }
 
+// Session transport -----------------------------------------------------------
+
 pub fn run(
   conn: http2.WebsocketStream,
   on_init: fn(connection.WebsocketConnection, process.Selector(user_message)) ->
@@ -70,6 +72,7 @@ pub fn run(
   on_close: fn(user_state) -> Nil,
 ) -> connection.Outcome {
   request_body_event(conn)
+
   websocket.run(
     stream_transport(conn),
     conn.context,
@@ -79,6 +82,15 @@ pub fn run(
   )
 }
 
+type Event(user_message) {
+  UserMessage(user_message)
+  Body(http2.BodyEvent)
+  LifecycleSignal(http2.StreamLifecycleSignal)
+  Exited(connection.Exit)
+}
+
+const final_write_timeout_ms: Int = 5000
+
 fn stream_transport(
   conn: http2.WebsocketStream,
 ) -> websocket.SessionTransport(Event(user_message), user_message) {
@@ -86,10 +98,11 @@ fn stream_transport(
     handle: fn(context) {
       connection.Http2Websocket(http2.WebsocketStream(..conn, context:))
     },
-    selector: fn(messages) { selector(conn, messages) },
-    receive: fn(selector) { receive_stream_event(conn, selector) },
+    selector: selector(conn, _),
+    receive: receive_stream_event(conn, _),
     send: fn(frame) {
-      write(conn, frame) |> result.map_error(http2.interrupted_to_string)
+      worker.write(conn.writer, frame, http2.MoreData)
+      |> result.map_error(http2.interrupted_to_string)
     },
     finish: fn(frame) {
       worker.write_within(
@@ -101,13 +114,6 @@ fn stream_transport(
       |> result.map_error(http2.interrupted_to_string)
     },
   )
-}
-
-type Event(user_message) {
-  UserMessage(user_message)
-  Body(http2.BodyEvent)
-  LifecycleSignal(http2.StreamLifecycleSignal)
-  Exited(connection.Exit)
 }
 
 fn selector(
@@ -128,6 +134,7 @@ fn receive_stream_event(
     Body(http2.ReadFailed) -> websocket.Gone
     Body(http2.ChunkEvent(data)) -> {
       request_body_event(conn)
+
       websocket.Data(data, end_of_input: False)
     }
 
@@ -153,30 +160,28 @@ fn request_body_event(conn: http2.WebsocketStream) -> Nil {
   )
 }
 
+// Sending frames --------------------------------------------------------------
+
 pub fn send_text_frame(
   conn: http2.WebsocketStream,
   text: String,
 ) -> Result(Nil, http2.Interrupted) {
-  write(conn, websocket.text_frame(conn.context, text))
+  let frame = websocket.text_frame(conn.context, text)
+  worker.write(conn.writer, frame, http2.MoreData)
 }
 
 pub fn send_binary_frame(
   conn: http2.WebsocketStream,
   data: BitArray,
 ) -> Result(Nil, http2.Interrupted) {
-  write(conn, websocket.binary_frame(conn.context, data))
+  let frame = websocket.binary_frame(conn.context, data)
+  worker.write(conn.writer, frame, http2.MoreData)
 }
 
 pub fn send_close_frame(
   conn: http2.WebsocketStream,
   reason: websocks.CloseReason,
 ) -> Result(Nil, http2.Interrupted) {
-  write(conn, websocket.close_frame(reason))
-}
-
-fn write(
-  conn: http2.WebsocketStream,
-  frame: BitArray,
-) -> Result(Nil, http2.Interrupted) {
+  let frame = websocket.close_frame(reason)
   worker.write(conn.writer, frame, http2.MoreData)
 }

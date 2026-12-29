@@ -2,6 +2,8 @@ import gleam/bit_array
 import gleam/list
 import gleam/option.{None, Some}
 
+// Frames and settings ---------------------------------------------------------
+
 pub type Frame {
   Data(stream_id: Int, end_stream: Bool, data: BitArray, payload_length: Int)
   Headers(
@@ -50,13 +52,6 @@ pub type ErrorCode {
   UnknownErrorCode(Int)
 }
 
-pub type Decoded {
-  Decoded(frame: Frame, rest: BitArray)
-  StreamError(stream_id: Int, error: ErrorCode, rest: BitArray)
-  ConnectionError(error: ErrorCode)
-  NeedMoreData
-}
-
 pub const max_window_size = 2_147_483_647
 
 pub const default_window_size = 65_535
@@ -66,6 +61,15 @@ pub const default_max_frame_size = 16_384
 pub const max_frame_size = 16_777_215
 
 pub const default_header_table_size = 4096
+
+// Frame decoding --------------------------------------------------------------
+
+pub type Decoded {
+  Decoded(frame: Frame, rest: BitArray)
+  StreamError(stream_id: Int, error: ErrorCode, rest: BitArray)
+  ConnectionError(error: ErrorCode)
+  NeedMoreData
+}
 
 pub fn decode(bytes: BitArray, max_frame_size: Int) -> Decoded {
   case bytes {
@@ -108,6 +112,7 @@ fn decode_payload(
     _unused:1,
     end_stream_or_ack_flag:1,
   >> = flags
+
   let padded = padded_flag == 1
   let end_stream_or_ack = end_stream_or_ack_flag == 1
 
@@ -117,6 +122,7 @@ fn decode_payload(
       use content <- unpad(padded, payload)
 
       let payload_length = bit_array.byte_size(payload)
+
       Decoded(
         Data(
           stream_id:,
@@ -135,6 +141,7 @@ fn decode_payload(
         priority_flag == 1,
         content,
       )
+
       Decoded(
         Headers(
           stream_id:,
@@ -220,6 +227,7 @@ fn decode_payload(
 
     0x9 -> {
       use <- require_nonzero_stream_id(stream_id)
+
       Decoded(
         Continuation(
           stream_id:,
@@ -326,6 +334,8 @@ fn decode_setting(
     _identifier, _value -> Ok(None)
   }
 }
+
+// Frame encoding --------------------------------------------------------------
 
 pub fn encode(frame: Frame) -> BitArray {
   case frame {
@@ -434,13 +444,6 @@ fn encode_frame_flags(end_stream_or_ack: Bool, end_headers: Bool) -> BitArray {
   <<0:5, bit(end_headers):1, 0:1, bit(end_stream_or_ack):1>>
 }
 
-fn bit(value: Bool) -> Int {
-  case value {
-    True -> 1
-    False -> 0
-  }
-}
-
 fn encode_settings(settings: List(Setting)) -> BitArray {
   use encoded, setting <- list.fold(settings, <<>>)
   let #(identifier, value) = case setting {
@@ -452,8 +455,18 @@ fn encode_settings(settings: List(Setting)) -> BitArray {
     MaxHeaderListSize(value) -> #(0x6, value)
     EnableConnectProtocol(value) -> #(0x8, bit(value))
   }
+
   <<encoded:bits, identifier:16, value:32>>
 }
+
+fn bit(value: Bool) -> Int {
+  case value {
+    True -> 1
+    False -> 0
+  }
+}
+
+// Error codes -----------------------------------------------------------------
 
 fn decode_error_code(code: Int) -> ErrorCode {
   case code {

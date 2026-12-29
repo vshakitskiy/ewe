@@ -9,6 +9,8 @@ import gleam/option
 import gleam/string
 import websocks
 
+// Request handling ------------------------------------------------------------
+
 pub type Connection {
   Http1(http1.RequestBodyReader)
   Http2(http2.RequestStream)
@@ -21,6 +23,8 @@ pub type Handler {
   )
 }
 
+// Response bodies -------------------------------------------------------------
+
 pub type Body {
   Bytes(bytes_tree.BytesTree)
   Text(String)
@@ -31,21 +35,6 @@ pub type Body {
   Websocket(Websocket)
 }
 
-pub type Sse {
-  SseHandler(handler: fn(SseConnection) -> Outcome)
-}
-
-pub type Websocket {
-  WebsocketSession(
-    compression: option.Option(websocks.CompressionExtensions),
-    handler: fn(WebsocketConnection) -> Outcome,
-  )
-}
-
-pub type Streaming {
-  StreamHandler(handler: fn(ResponseWriter) -> Nil)
-}
-
 pub type File {
   OpenFile(descriptor: FileDescriptor, offset: Int, length: Int)
   PendingFile(path: String, offset: Int, length: Int)
@@ -53,14 +42,31 @@ pub type File {
 
 pub type FileDescriptor
 
+pub type Streaming {
+  StreamHandler(handler: fn(ResponseWriter) -> Nil)
+}
+
 pub type ResponseWriter {
   Http1Writer(http1.ResponseWriter)
   Http2Writer(http2.ResponseWriter)
 }
 
+// Streaming sessions ----------------------------------------------------------
+
+pub type Sse {
+  SseHandler(handler: fn(SseConnection) -> Outcome)
+}
+
 pub type SseConnection {
   Http1Sse(http1.SseConnection)
   Http2Sse(http2.SseStream)
+}
+
+pub type Websocket {
+  WebsocketSession(
+    compression: option.Option(websocks.CompressionExtensions),
+    handler: fn(WebsocketConnection) -> Outcome,
+  )
 }
 
 pub type WebsocketConnection {
@@ -81,6 +87,8 @@ pub type Next(user_state, user_message) {
   Stop
   StopAbnormal(reason: String)
 }
+
+// Connection messages and exits -----------------------------------------------
 
 pub type ConnectionMessage {
   IdleTimeout(deadline_ms: Int)
@@ -108,38 +116,27 @@ pub fn select_exits(
   let parent = parent_pid()
 
   use exit <- process.select_trapped_exits(selector)
-  map(classify_exit(exit, parent))
-}
-
-fn classify_exit(
-  exit: process.ExitMessage,
-  parent: Result(process.Pid, Nil),
-) -> Exit {
-  case parent == Ok(exit.pid), exit.reason {
+  let event = case parent == Ok(exit.pid), exit.reason {
     True, _reason -> ParentExited
     False, process.Normal -> LinkedProcessExitedNormally
     False, process.Killed -> LinkedProcessFailed("a linked process was killed")
     False, process.Abnormal(reason) ->
       LinkedProcessFailed("a linked process exited: " <> string.inspect(reason))
   }
+
+  map(event)
 }
 
 @external(erlang, "ewe_ffi", "parent_pid")
 pub fn parent_pid() -> Result(process.Pid, Nil)
+
+// Buffering and timekeeping ---------------------------------------------------
 
 pub fn append_buffer(buffer: BitArray, data: BitArray) -> BitArray {
   case buffer {
     <<>> -> data
     _buffer -> <<buffer:bits, data:bits>>
   }
-}
-
-pub fn start_idle_timer(
-  timeout_to: process.Subject(ConnectionMessage),
-  timeout_ms: Int,
-  deadline_ms: Int,
-) -> process.Timer {
-  process.send_after(timeout_to, timeout_ms, IdleTimeout(deadline_ms))
 }
 
 @external(erlang, "ewe_ffi", "monotonic_ms")

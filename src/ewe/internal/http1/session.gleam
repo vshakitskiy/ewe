@@ -4,12 +4,23 @@ import gleam/erlang/process
 import gleam/result
 import tup/socket
 
-const active_count = 100
+// Session messages ------------------------------------------------------------
 
 pub opaque type Message(user_message) {
   FromUser(user_message)
   FromSocket(socket.Message)
   Exited(connection.Exit)
+}
+
+pub fn selector(
+  transport: socket.Transport,
+  messages: process.Selector(user_message),
+) -> process.Selector(Message(user_message)) {
+  let incoming = socket.selector(transport) |> process.map_selector(FromSocket)
+
+  process.map_selector(messages, FromUser)
+  |> process.merge_selector(incoming)
+  |> connection.select_exits(Exited)
 }
 
 pub type Event(user_message) {
@@ -18,16 +29,6 @@ pub type Event(user_message) {
   Closed
   Shutdown
   Failed(String)
-}
-
-pub fn selector(
-  transport: socket.Transport,
-  messages: process.Selector(user_message),
-) -> process.Selector(Message(user_message)) {
-  let incoming = socket.selector(transport) |> process.map_selector(FromSocket)
-  process.map_selector(messages, FromUser)
-  |> process.merge_selector(incoming)
-  |> connection.select_exits(Exited)
 }
 
 pub fn receive(
@@ -40,17 +41,23 @@ pub fn receive(
     FromSocket(socket.Incoming(data)) -> Data(data)
     FromSocket(socket.Disconnected) -> Closed
     FromSocket(socket.Failed(reason)) -> Failed(socket.describe_error(reason))
+
     FromSocket(socket.Exhausted) ->
       case activate(transport, socket) {
         Ok(Nil) -> receive(transport, socket, selector)
         Error(reason) -> Failed(socket.describe_error(reason))
       }
+
     Exited(connection.LinkedProcessExitedNormally) ->
       receive(transport, socket, selector)
     Exited(connection.ParentExited) -> Shutdown
     Exited(connection.LinkedProcessFailed(reason)) -> Failed(reason)
   }
 }
+
+// Socket mode -----------------------------------------------------------------
+
+const active_count = 100
 
 pub fn activate(
   transport: socket.Transport,
