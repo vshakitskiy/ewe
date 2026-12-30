@@ -1,11 +1,8 @@
 {"1.2.0",
-[{<<"roadrunner">>,{pkg,<<"roadrunner">>,<<"0.8.0">>},0},
- {<<"telemetry">>,{pkg,<<"telemetry">>,<<"1.4.2">>},1}]}.
+[{<<"roadrunner">>,{pkg,<<"roadrunner">>,<<"0.18.4">>},0}]}.
 [
 {pkg_hash,[
- {<<"roadrunner">>, <<"7BBC9DA8E2085EA94FE0A06DB51DBAD762AA016E70972F2A533C3914438C96F6">>},
- {<<"telemetry">>, <<"A0CB522801DFFB1C49FE6E30561BADFFC7B6D0E180DB1300DF759FAA22062855">>}]},
+ {<<"roadrunner">>, <<"BD2AD62F9AB6955CC78488F1CA28F2F6B548B5603DC436F6E90D5E1A2848723B">>}]},
 {pkg_hash_ext,[
- {<<"roadrunner">>, <<"76F3389A27CE084FF380F80C6DE73C2448A6702017A2C22ACF34DE606C8239D1">>},
- {<<"telemetry">>, <<"928F6495066506077862C0D1646609EED891A4326BEE3126BA54B60AF61FEBB1">>}]}
+ {<<"roadrunner">>, <<"526A295940884F56924A08460A9604D2C03AA6F2148749E719C04240501DCCA2">>}]}
 ].

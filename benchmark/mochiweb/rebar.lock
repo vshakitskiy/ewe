@@ -1,8 +1,8 @@
 {"1.2.0",
-[{<<"mochiweb">>,{pkg,<<"mochiweb">>,<<"3.5.0">>},0}]}.
+[{<<"mochiweb">>,{pkg,<<"mochiweb">>,<<"3.6.1">>},0}]}.
 [
 {pkg_hash,[
- {<<"mochiweb">>, <<"A6DE5BABF2832B5CC8BA3F9E70417F54A99BC4CEC5AC9AFF4B783A643D36D804">>}]},
+ {<<"mochiweb">>, <<"A725C9BF96C1983AAD9B3DB1DF76EBAFF292FC46B8CB7C7AD643A8AE3023591E">>}]},
 {pkg_hash_ext,[
- {<<"mochiweb">>, <<"C35DF2787FFFD009AB2F2470768AD1CDC993EAB2C68CD7DDF75171C1462265D6">>}]}
+ {<<"mochiweb">>, <<"23BC48BC8A129B4E894648C01A1EC77405E879B8B3D7E170711CCA6AC1DC819C">>}]}
 ].
