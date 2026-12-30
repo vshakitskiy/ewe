@@ -9,8 +9,7 @@ import gleam/option.{None}
 import gleam/otp/static_supervisor as supervisor
 import logging
 
-// Every SSE client here listens to the same topic, so a message posted to the
-// server reaches all of them.
+// Every SSE client here listens to the same topic.
 const topic = "messages"
 
 pub fn main() -> Nil {
@@ -19,17 +18,15 @@ pub fn main() -> Nil {
 
   // Create a named pubsub process for broadcasting messages to all connected
   // SSE clients.
-  //
   let pubsub_name = process.new_name("pubsub")
   let pubsub = process.named_subject(pubsub_name)
 
-  // Remember, `handle_request(_, pubsub)` is the same as:
+  // Writing `handle_request(_, pubsub)` is the same as:
   // fn(request) { handle_request(request, pubsub) }
   let handler = handle_request(_, pubsub)
 
-  // Use a supervisor to manage both the pubsub worker and web server.
-  // OneForAll means if either crashes, both will restart together.
-  //
+  // Use a supervisor to manage both the pubsub worker and web server. OneForAll
+  // means if either of them crashes, both will restart together.
   let assert Ok(_) =
     supervisor.new(supervisor.OneForAll)
     |> supervisor.add(pubsub.worker(pubsub_name))
@@ -68,12 +65,11 @@ fn handle_request(
     // Establish a Server-Sent Events connection. SSE is a one-way channel
     // from server to client. The connection stays open and the server can
     // push events at any time. The `content-type` and `cache-control` headers
-    // the stream needs are set by ewe.
+    // are automatically set by ewe!
     http.Get, "/sse" ->
       response.new(200)
       |> ewe.sse(
-        // Subscribe this client to the pubsub and listen on the subject it
-        // publishes to.
+        // Subscribe this client to the pubsub and listen on the subject.
         on_init: fn(_conn, selector) {
           let client = process.new_subject()
           pubsub.subscribe(pubsub, topic:, client:)

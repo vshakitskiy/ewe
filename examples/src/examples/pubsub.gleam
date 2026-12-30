@@ -1,6 +1,6 @@
-//// A small topic based pubsub shared by the examples that need one. Clients
-//// subscribe with a subject of their own message type and every message
-//// published to a topic is sent to each of them.
+//// A small topic based pubsub shared by the examples. Clients can subscribe
+//// and pass the subject with the custom message type. Every message published
+//// to a topic is sent to all subscribed clients.
 
 import gleam/dict
 import gleam/erlang/charlist
@@ -18,8 +18,7 @@ pub type Message(message) {
   Publish(topic: String, message: message)
 }
 
-/// Returns the pubsub worker to add to a supervisor. Pass the same name to
-/// `process.named_subject` to talk to it.
+/// Returns the pubsub worker to add to a supervisor.
 pub fn worker(
   named: process.Name(Message(message)),
 ) -> supervision.ChildSpecification(process.Subject(Message(message))) {

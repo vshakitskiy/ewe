@@ -14,8 +14,7 @@ pub fn main() {
   logging.set_level(logging.Info)
 
   // A server that streams the request body back as a chunked response.
-  // This demonstrates how to handle large uploads.
-  //
+  // This example demonstrates how to handle large uploads.
   let assert Ok(_) =
     ewe.new(handler: handle_request)
     |> ewe.bind(to: "0.0.0.0")
@@ -49,20 +48,18 @@ fn handle_stream(
     request.get_header(req, "content-type")
     |> result.unwrap("application/octet-stream")
 
-  // Stream the response. The body is framed as chunked and every chunk we send 
-  // reaches the client right away. The handler runs in the same connection 
-  // process and owns the stream until it finishes it.
+  // Stream the response. The body will be sent in chunks.
   response.new(200)
   |> response.set_header("content-type", content_type)
-  // Remember, `echo_body(req, _, max_chunk_bytes)` is the same as:
+  // `echo_body(req, _, max_chunk_bytes)` is the same as:
   // fn(writer) { echo_body(req, writer, max_chunk_bytes) }
   |> ewe.stream_response(echo_body(req, _, max_chunk_bytes))
 }
 
 // Let's read the request body one chunk in a time and write each one back out,
 // acting as an echo. The request body returned by `Chunk` case carries the
-// rest of the body so it has to be fed into the next read to achieve correct 
-// reading. 
+// rest of the body, we must forward it into the next read to achieve the
+// correct reading.
 fn echo_body(
   req: request.Request(ewe.Connection),
   writer: ewe.ResponseWriter,

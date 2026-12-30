@@ -10,9 +10,7 @@ pub fn main() {
   logging.configure()
   logging.set_level(logging.Info)
 
-  // A server that logs who every request came from and tells the client its own
-  // address, the way `curl ifconfig.me` does.
-  //
+  // This will be a server that logs the client address.
   let assert Ok(_) =
     ewe.new(handler: handle_request)
     |> ewe.bind(to: "0.0.0.0")
@@ -25,8 +23,8 @@ pub fn main() {
 fn handle_request(
   request: request.Request(ewe.Connection),
 ) -> response.Response(ewe.Body) {
-  // The connection the request carries is what the client's address is read
-  // from, so it is `request.body` that goes in here.
+  // The request body is the Connection that is used to get the client's
+  // address.
   let client = describe_client(request.body)
 
   logging.log(
@@ -43,15 +41,13 @@ fn handle_request(
   |> response.set_body(ewe.Text(client <> "\n"))
 }
 
-// Behind a proxy this is the proxy's address and not the browser's. The address
-// the proxy puts in `x-forwarded-for` is the one to use there. 
-// 
+// Behind a proxy there will be the proxy's address instead! Proxies put the
+// actual address in headers like `x-forwarded-for`.
+//
 // See https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For
 fn describe_client(connection: ewe.Connection) -> String {
   case ewe.get_client_info(connection) {
     ewe.TcpSocketAddress(ip_address:, port:) -> {
-      // An IPv6 address is bracketed so the port stays readable next to the
-      // colons the address itself is full of.
       let host = case ip_address {
         ewe.IpV6(..) -> "[" <> ewe.ip_address_to_string(ip_address) <> "]"
         ewe.IpV4(..) -> ewe.ip_address_to_string(ip_address)
@@ -60,8 +56,8 @@ fn describe_client(connection: ewe.Connection) -> String {
       host <> ":" <> int.to_string(port)
     }
 
-    // A unix socket client is unnamed unless it bound a path of its own, which
-    // clients rarely do, so most of the time there is no path to report.
+    // A unix socket client is usually unnamed, so mostly we will receive the
+    // no path case.
     ewe.UnixSocketAddress(path: "") -> "unix socket"
     ewe.UnixSocketAddress(path:) -> "unix:" <> path
   }

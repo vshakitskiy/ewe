@@ -11,7 +11,6 @@ pub fn main() {
   logging.set_level(logging.Info)
 
   // An echo server that reads the request body and sends it back.
-  //
   let assert Ok(_) =
     ewe.new(handler: handle_request)
     |> ewe.bind(to: "0.0.0.0")
@@ -29,9 +28,9 @@ fn handle_request(
     request.get_header(request, "content-type")
     |> result.unwrap("application/octet-stream")
 
-  // Read the entire request body into memory with a 10KB limit. This blocks
-  // until the full body is received. For large uploads or streaming data use
-  // ewe.read_body_chunk instead.
+  // Read the entire request body into memory with a 10KB limit. This function
+  // blocks until the full body is received. For large uploads or streaming data
+  // use ewe.read_body_chunk instead.
   case ewe.read_body(request, limit: 10_240) {
     Ok(req) ->
       response.new(200)

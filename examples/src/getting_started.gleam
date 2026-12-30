@@ -5,17 +5,12 @@ import gleam/http/response
 import logging
 
 pub fn main() {
-  // This sets the logger to print Info level logs. I recommend using `logging`
+  // Let's set the logger to print Info level logs. I recommend using `logging`
   // package, unless you prefer other tools.
-  //
   logging.configure()
   logging.set_level(logging.Info)
 
-  // For the web server setup we need to create process names at the place where 
-  // your program starts. These names are required for the acceptor pool working 
-  // correctly.
   // Start the ewe web server binding to all interfaces.
-  //
   let assert Ok(_) =
     ewe.new(handler: handle_request)
     |> ewe.bind(to: "0.0.0.0")
@@ -23,18 +18,16 @@ pub fn main() {
     |> ewe.start
 
   // Put the main process into sleep.
-  //
   process.sleep_forever()
 }
 
 // This is the HTTP request handler.
-//
 fn handle_request(
   _request: request.Request(ewe.Connection),
 ) -> response.Response(ewe.Body) {
   // When sending response with body it is important to include `content-type`
   // header representing what type your body is. You don't need to specify
-  // `content-length` as it is calculated automatically by ewe.
+  // `content-length` as it is calculated automatically by ewe!
   response.new(200)
   |> response.set_header("content-type", "text/plain; charset=utf-8")
   |> response.set_body(ewe.Text("Hello, World!"))

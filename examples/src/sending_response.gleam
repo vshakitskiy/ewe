@@ -13,7 +13,6 @@ pub fn main() {
   logging.set_level(logging.Info)
 
   // A server demonstrating different response body types and path routing.
-  //
   let assert Ok(_) =
     ewe.new(handler: handle_request)
     |> ewe.bind(to: "0.0.0.0")
@@ -37,8 +36,8 @@ fn handle_request(
     }
 
     ["bytes", amount] -> {
-      // Use Bytes for binary responses. We generate random bytes to
-      // demonstrate sending binary data.
+      // Use Bytes for binary responses. We generate random bytes to demonstrate
+      // sending binary data.
       let body =
         int.parse(amount)
         |> result.unwrap(0)

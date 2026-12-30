@@ -13,16 +13,14 @@ pub fn main() {
   // Create a named pubsub process for topic-based message broadcasting.
   // Multiple clients can subscribe to different topics and receive messages
   // sent to those topics.
-  //
   let pubsub_name = process.new_name("pubsub")
   let pubsub = process.named_subject(pubsub_name)
 
-  // Remember, `handle_request(_, pubsub)` is the same as:
+  // `handle_request(_, pubsub)` is the same as:
   // fn(request) { handle_request(request, pubsub) }
   let handler = handle_request(_, pubsub)
 
   // Set up supervision for both pubsub and the web server.
-  //
   let assert Ok(_) =
     supervisor.new(supervisor.OneForAll)
     |> supervisor.add(pubsub.worker(pubsub_name))
@@ -57,7 +55,7 @@ type WebsocketState {
   )
 }
 
-// What one client sends to everyone else subscribed to the same topic.
+// What client sends to everyone else subscribed to the same topic.
 type Broadcast {
   Text(String)
   Bytes(BitArray)
@@ -70,13 +68,10 @@ fn handle_topic(
 ) -> response.Response(ewe.Body) {
   // Upgrade the HTTP connection to WebSocket. Unlike SSE, WebSocket is
   // bidirectional, so both client and server can send messages at any time.
-  // The upgrade needs an HTTP/1.1 connection, an HTTP/2 one is answered
-  // with a 501.
-  //
   ewe.websocket(
     request: req,
     // Initialize the WebSocket connection. The selector allows receiving
-    // messages from both the WebSocket and the pubsub system.
+    // messages from both the WebSocket and the pubsub.
     on_init: fn(_conn, selector) {
       logging.log(logging.Info, "WebSocket connection opened")
 
@@ -100,7 +95,6 @@ fn handle_topic(
 
 // Handle three types of messages: text from client, binary from client,
 // and broadcast messages from the pubsub system.
-//
 fn handle_websocket_message(
   conn: ewe.WebsocketConnection,
   state: WebsocketState,

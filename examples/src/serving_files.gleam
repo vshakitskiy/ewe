@@ -13,7 +13,6 @@ pub fn main() {
   logging.set_level(logging.Info)
 
   // Start a simple file server that serves files from the "public" directory.
-  //
   let assert Ok(_) =
     ewe.new(handler: handle_request)
     |> ewe.bind(to: "0.0.0.0")
@@ -27,7 +26,7 @@ fn handle_request(
   request: request.Request(ewe.Connection),
 ) -> response.Response(ewe.Body) {
   // Resolve the URL path against the `public` directory and confirm the result
-  // stays inside it.
+  // stays inside the folder.
   let dir = absname("public")
   let relative = string.drop_start(request.path, 1)
   let segments = string.split(relative, "/")
@@ -40,7 +39,7 @@ fn handle_request(
   let resolved = absname_join(dir, relative)
   case string.starts_with(resolved, dir <> "/") {
     True -> {
-      // Load the file from disk with ewe.file(). This function will provide the 
+      // Load the file from disk with ewe.file(). This function will provide the
       // most optimized way of serving the file in ewe.
       case ewe.file(request.body, resolved, offset: None, limit: None) {
         Ok(file) -> {

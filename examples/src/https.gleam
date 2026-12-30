@@ -8,7 +8,7 @@ pub fn main() {
   logging.configure()
   logging.set_level(logging.Debug)
 
-  // Start the server that has TLS enabled with certificates on disk. You can 
+  // Let's start the server with TLS enabled via certificates on disk. You can
   // also provide any in-memory certificates.
   let assert Ok(_) =
     ewe.new(handler: handle_request)
