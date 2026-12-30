@@ -164,7 +164,7 @@ fn encode_body(
         state,
         status,
         keep_alive,
-        string.byte_size(text),
+        string.code_unit_size(text),
         InlineBody(bytes_tree.from_string(text)),
       )
 

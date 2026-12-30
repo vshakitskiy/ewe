@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v10.0.0 - 30.12.2026
 
 - Replace the `date` header clock with `gnomon`.
 - Optimize the timer.

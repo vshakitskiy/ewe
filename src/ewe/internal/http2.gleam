@@ -1470,7 +1470,7 @@ fn open_body(
     }
 
     connection.Text(text) -> {
-      let size = string.byte_size(text)
+      let size = string.code_unit_size(text)
       Ok(#([outbox.Bytes(bytes_tree.from_string(text), size)], size, []))
     }
 

@@ -36,7 +36,7 @@ pub fn response_plan(status: Int, is_head: Bool) -> ResponsePlan {
 pub fn head_length(body: connection.Body) -> ContentLengthPolicy {
   case body {
     connection.Bytes(tree) -> SetLength(bytes_tree.byte_size(tree))
-    connection.Text(text) -> SetLength(string.byte_size(text))
+    connection.Text(text) -> SetLength(string.code_unit_size(text))
     connection.Empty -> SetLength(0)
     connection.File(connection.OpenFile(length:, ..))
     | connection.File(connection.PendingFile(length:, ..)) -> SetLength(length)

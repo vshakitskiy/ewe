@@ -1,5 +1,5 @@
 name = "ewe"
-version = "9.1.0"
+version = "10.0.0"
 
 description = "🐑 a fluffy HTTP/1 and HTTP/2 web server for Gleam"
 target = "erlang"
@@ -18,7 +18,7 @@ pages = [
 
 [dependencies]
 alpacki = ">= 3.0.1 and < 4.0.0"
-gleam_stdlib = ">= 1.0.0 and < 2.0.0"
+gleam_stdlib = ">= 1.3.0 and < 2.0.0"
 gleam_otp = ">= 1.1.0 and < 2.0.0"
 gleam_http = ">= 4.3.0 and < 5.0.0"
 logging = ">= 1.3.0 and < 2.0.0"
